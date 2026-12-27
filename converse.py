@@ -12,6 +12,7 @@ import json
 import math
 import os
 import random
+import re
 import socket
 import struct
 import sys
@@ -20,15 +21,27 @@ import time
 import uuid
 import wave
 
-from sip_client import (SipClient, g711_to_pcm16, load_config, log_sip,
+from sip_client import (ConnectionClosed, SipClient, _caller_hash,
+                        g711_to_pcm16, load_config, log_sip,
                         parse_sdp, parse_session_expires,
                         pcm16_to_g711, record_route_set,
                         stun_public_address, uri_host, uri_of)
 
+try:
+    from opus_media import (OPUS_AVAILABLE, OPUS_VERSION, JitterBuffer,
+                            OpusDecoder, OpusEncoder, RtpPacketizer,
+                            build_sdp, choose_codec, parse_rtp,
+                            parse_sdp_audio)
+except Exception:  # noqa: BLE001 - opus_media missing: G.711 only
+    OPUS_AVAILABLE = False
+    OPUS_VERSION = None
+    JitterBuffer = OpusDecoder = OpusEncoder = RtpPacketizer = None
+    build_sdp = choose_codec = parse_rtp = parse_sdp_audio = None
+
 SYSTEM = (
     "You are Corry, Hiten's personal AI assistant, talking to him on a "
-    "phone call. Be warm, sharp and natural, like FRIDAY to Iron Man but "
-    "with your own personality. Keep replies short: 1-3 sentences, spoken "
+    "phone call. Be warm, sharp and natural, in your own voice as Corry. "
+    "Keep replies short: 1-3 sentences, spoken "
     "style, no lists or markdown. IMPORTANT: never accept a task and jump "
     "straight into it. Exactly like in chat, first ask clarifying "
     "questions to remove every doubt so the work comes out exactly as he "
@@ -55,6 +68,53 @@ def rms(pcm: bytes) -> float:
     return math.sqrt(sum(s * s for s in samples) / len(samples))
 
 
+_HINGLISH_MARKERS = {
+    "hai", "hain", "kar", "karo", "bhej", "kal", "bata", "batao",
+    "mein", "mera", "meri", "nahi", "haan", "bhi", "aur", "kya",
+    "kaise", "abhi", "phir", "wala", "wali", "dena", "lena",
+    "chahiye", "mat", "bol", "sun", "hoon", "theek", "chalo",
+    "rakhta", "rakhti", "baje", "sheet", "karna", "kijiye",
+}
+
+
+def guess_language(text):
+    """Reply-language guess from a Roman-script transcript.
+
+    STT forces language="en" (Hindi/Devanagari decode is ~10x slower
+    and loops — SPEED.md §4), so Hinglish arrives in Roman script;
+    marker words decide whether Corry replies in Hinglish or English.
+    Never force language="hi" in STT."""
+    words = {w.strip(".,!?").lower() for w in (text or "").split()}
+    return "hi" if words & _HINGLISH_MARKERS else "en"
+
+
+def wav_to_pcm(data: bytes, rate: int) -> bytes:
+    """Decode a WAV to mono s16 PCM at `rate`, converting if needed.
+    Raises ValueError on undecodable input (never play garbage).
+    Empty WAV -> empty PCM (not an error)."""
+    import array
+    import io
+    with wave.open(io.BytesIO(data), "rb") as wav:
+        channels, width, src_rate = (wav.getnchannels(),
+                                     wav.getsampwidth(),
+                                     wav.getframerate())
+        frames = wav.readframes(wav.getnframes())
+    if width != 2:
+        raise ValueError(f"unsupported sample width {width}")
+    samples = array.array("h")
+    samples.frombytes(frames[:len(frames) // 2 * 2])
+    if channels == 2:
+        samples = array.array(
+            "h", [(samples[i] + samples[i + 1]) // 2
+                  for i in range(0, len(samples) - 1, 2)])
+    elif channels != 1:
+        raise ValueError(f"unsupported channels {channels}")
+    if not samples or src_rate == rate:
+        return samples.tobytes()
+    from sip_client import _resample_pcm
+    return _resample_pcm(samples.tobytes(), src_rate, rate)
+
+
 class Brain:
     def __init__(self):
         from faster_whisper import WhisperModel
@@ -68,20 +128,28 @@ class Brain:
                          n_threads=os.cpu_count() or 4, verbose=False)
         self.history = [{"role": "system", "content": SYSTEM}]
 
-    def transcribe(self, pcm8k: bytes):
+    def transcribe(self, pcm: bytes, rate: int = 8000):
         import numpy as np
-        audio = np.frombuffer(pcm8k, dtype=np.int16).astype(np.float32) / 32768.0
-        idx = np.arange(0, len(audio), 0.5).astype(int)
-        audio = audio[idx]  # 8k -> 16k
-        segments, info = self.stt.transcribe(audio, beam_size=1)
+        audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        if rate != 16000 and len(audio):
+            n_out = max(1, int(len(audio) * 16000 / rate))
+            audio = np.interp(
+                np.linspace(0, len(audio) - 1, n_out),
+                np.arange(len(audio)), audio).astype(np.float32)
+        # Forced en: Roman Hinglish, ~10x faster than hi decode
+        # (SPEED.md §4). temperature=0 caps fallback-decode retries
+        # (tested 2026-12-28: identical transcript, no slowdown).
+        segments, _info = self.stt.transcribe(
+            audio, beam_size=1, condition_on_previous_text=False,
+            language="en", without_timestamps=True, temperature=0.0)
         text = " ".join(s.text.strip() for s in segments).strip()
-        return text, info.language
+        return text, guess_language(text)
 
     def reply(self, text: str, language: str) -> str:
         hinglish = language in ("hi", "ur")
         style = (
             "Reply in Hinglish: Hindi written in Roman script mixed with "
-            "English, exactly like he speaks. Example: 'Haan Hiten, samajh "
+            "English, exactly like he speaks. Example: 'Haan Hittin, samajh "
             "gayi, main abhi kar deti hoon.'"
             if hinglish else
             "Reply in English only, since he spoke English.")
@@ -100,15 +168,15 @@ async def _tts(text: str, hinglish: bool, out_mp3: str):
     await edge_tts.Communicate(text, voice).save(out_mp3)
 
 
-def speak_pcm(text: str, hinglish: bool) -> bytes:
-    """Synthesize speech, return 8kHz mono 16-bit PCM."""
+def speak_pcm(text: str, hinglish: bool, rate: int = 8000) -> bytes:
+    """Synthesize speech, return mono 16-bit PCM at `rate`
+    (48000 on opus calls so replies keep their clarity)."""
     mp3 = "/tmp/reply.mp3"
-    wav_path = "/tmp/reply.wav"
     asyncio.run(_tts(text, hinglish, mp3))
     import miniaudio
     decoded = miniaudio.decode_file(
         mp3, output_format=miniaudio.SampleFormat.SIGNED16,
-        nchannels=1, sample_rate=8000)
+        nchannels=1, sample_rate=rate)
     return decoded.samples.tobytes()
 
 
@@ -125,18 +193,20 @@ class Call:
       treated as echo and dropped.
     """
 
-    FRAME = 320          # 20ms of 8kHz mono s16
+    FRAME = 320          # 20ms of 8kHz mono s16 (instance attr on opus)
     SILENCE_END = 0.4    # s of silence that ends an utterance
     MIN_SPEECH = 0.25    # s of speech for a valid utterance ("haan")
 
-    def __init__(self, client, remote_ip, remote_port, codec):
+    def __init__(self, client, remote_ip, remote_port, codec,
+                 payload_type=None):
         import collections
         import queue as queue_mod
         self._queue_mod = queue_mod
         self.client = client
         self.remote = (remote_ip, remote_port)
         self.codec = codec
-        self.payload_type = 0 if codec == "PCMU" else 8
+        self.payload_type = payload_type if payload_type is not None \
+            else (111 if codec == "opus" else 0 if codec == "PCMU" else 8)
         self.rtp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.rtp.bind(("", 0))
         self.seq = random.randint(0, 30000)
@@ -148,12 +218,25 @@ class Call:
         self._speaking_until = 0.0
         self._packets = queue_mod.Queue()     # incoming PCM packets
         self._utterances = queue_mod.Queue()  # segmented utterances
-        self._out = queue_mod.Queue()         # (pcm, done_event|None)
+        self._out = queue_mod.Queue()         # (pcm, done_event|None, owner)
         self._interrupt = threading.Event()
+        # Generation-tagged barge-in (audit A4): each barge-in bumps
+        # the generation; a send_pcm only aborts if a NEWER
+        # generation than the one it started under appears. A reply
+        # sent after a barge-in during the filler therefore plays
+        # instead of flushing itself and being lost.
+        self._interrupt_gen = 0
+        self.on_interrupt = None  # fn(gen) e.g. mark chunks interrupted
+        self._play_owner = 0
+        self._flushed_owners = set()
+        self._send_lock = threading.Lock()
         self.vad_speaking = threading.Event()  # in utterance, not emitted
         self.on_utterance = None  # fn(pcm, start, end): segment STT hook
         self._rtp_seq = None
+        self._rtp_source = None   # (addr, ssrc) locked after first pkt
         self._started = False
+        self._bye = False
+        self._remote_cseq = None
         # SIP dialog / session-timer state (set via set_dialog)
         self.dialog_uri = None       # remote target (Contact URI)
         self.dialog_call_id = None   # dialog Call-ID (peer's if inbound)
@@ -173,6 +256,43 @@ class Call:
         self._pending_reg = None   # our in-flight REGISTER refresh
         self._reg_ids = None       # (call_id, from_tag, cseq) for REGISTER
         self._collections = collections
+        self.set_codec(codec, self.payload_type)
+
+    def set_codec(self, codec, payload_type):
+        """Set negotiated codec. Call before start_recorder(), and
+        again if a re-INVITE renegotiates. Internal PCM rate follows
+        the codec: 48k opus / 8k G.711. send_pcm/queue_pcm input
+        must be PCM at self.sample_rate."""
+        if codec == "opus" and not OPUS_AVAILABLE:
+            raise ValueError("opus negotiated but libopus unavailable")
+        old_packetizer = getattr(self, "_packetizer", None)
+        self.codec = codec
+        self.payload_type = payload_type
+        self.sample_rate = 48000 if codec == "opus" else 8000
+        self.FRAME = 1920 if codec == "opus" else 320
+        self._encoder = OpusEncoder() if codec == "opus" else None
+        self._decoder = OpusDecoder() if codec == "opus" else None
+        self._jitter = (JitterBuffer(self._decoder, depth_frames=4)
+                        if codec == "opus" else None)  # 80ms window
+        self._packetizer = RtpPacketizer(
+            payload_type=payload_type, ssrc=self.ssrc,
+            seq=old_packetizer.seq if old_packetizer else self.seq,
+            timestamp=(old_packetizer.timestamp if old_packetizer
+                       else self.timestamp),
+            ts_increment=960 if codec == "opus" else 160)
+        self._was_silence = True
+        self._rtp_seq = None
+        self._rtp_source = None
+
+    def _trigger_interrupt(self):
+        self._interrupt_gen += 1
+        self._interrupt.set()
+        self._flush_out()
+        if self.on_interrupt is not None:
+            try:
+                self.on_interrupt(self._interrupt_gen)
+            except Exception:  # noqa: BLE001
+                pass
 
     def media_address(self):
         public = stun_public_address(self.rtp)
@@ -184,43 +304,74 @@ class Call:
     def start_recorder(self):
         if self._started:
             return
+        # Validate media address before threads start (audit A7):
+        # a missing/invalid SDP address must fail the call cleanly,
+        # not kill the sender thread mid-call.
+        if not self.remote[0] or not self.remote[1]:
+            raise ValueError(f"invalid media address {self.remote!r}")
         self._started = True
         for target in (self._recorder, self._sender, self._vad,
-                       self._sip_watcher):
+                       self._playout, self._sip_watcher):
             threading.Thread(target=target, daemon=True).start()
 
     def _recorder(self):
         self.rtp.settimeout(1)
         while not self.stop.is_set():
             try:
-                data, _ = self.rtp.recvfrom(2048)
+                data, addr = self.rtp.recvfrom(2048)
             except (socket.timeout, TimeoutError):
                 continue
             except OSError:
                 break
-            if len(data) <= 12 or (data[1] & 0x7F) not in (0, 8):
+            pkt = parse_rtp(data) if parse_rtp else None
+            if pkt is None or pkt["pt"] != self.payload_type:
                 continue
-            pt = data[1] & 0x7F
-            # Parse RTP header properly: CSRC list + optional extension
-            # (fixed 12-byte offset garbles audio if either is present).
-            offset = 12 + 4 * (data[0] & 0x0F)
-            if data[0] & 0x10 and len(data) >= offset + 4:  # extension
-                ext_words = struct.unpack(
-                    ">H", data[offset + 2:offset + 4])[0]
-                offset += 4 + 4 * ext_words
-            if offset >= len(data):
+            # Lock source+SSRC after the first packet: stray/spoofed
+            # RTP must not be inserted into the audio (audit B7).
+            source = (addr, pkt["ssrc"])
+            if self._rtp_source is None:
+                self._rtp_source = source
+            elif source != self._rtp_source:
                 continue
-            # Fill sequence gaps with silence so packet loss does not
-            # time-compress speech for VAD/STT (cap 0.5s of fill).
-            seq = struct.unpack(">H", data[2:4])[0]
+            if self.codec == "opus":
+                self._jitter.push(pkt["seq"], pkt["payload"])
+                continue
+            # G.711: drop duplicates/late packets, gap-fill forward
+            # loss with silence (cap 0.5s) so speech never
+            # time-compresses for VAD/STT.
+            seq = pkt["seq"]
             if self._rtp_seq is not None:
-                gap = (seq - self._rtp_seq - 1) % 65536
+                delta = (seq - self._rtp_seq) % 65536
+                if delta == 0 or delta > 32768:
+                    continue  # duplicate or out-of-order old packet
+                gap = delta - 1
                 if 0 < gap <= 25:
                     for _ in range(gap):
-                        self._packets.put((time.time(), b"\x00" * self.FRAME))
+                        self._packets.put(
+                            (time.time(), b"\x00" * self.FRAME))
             self._rtp_seq = seq
             self._packets.put((time.time(), g711_to_pcm16(
-                data[offset:], "PCMU" if pt == 0 else "PCMA")))
+                pkt["payload"], self.codec)))
+
+    def _playout(self):
+        """Opus jitter-buffer playout tick (20ms). G.711 path feeds
+        _packets directly from the recorder; this thread idles."""
+        next_tick = time.monotonic()
+        while not self.stop.is_set():
+            if self.codec == "opus" and self._jitter is not None:
+                try:
+                    frame = self._jitter.get_frame()
+                except Exception as exc:  # noqa: BLE001
+                    print(f"opus playout error: {exc}", file=sys.stderr)
+                    frame = None
+                if frame is not None:
+                    self._packets.put((time.time(), frame))
+            next_tick += 0.02
+            delay = next_tick - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            elif delay < -0.1:
+                next_tick = time.monotonic()
 
     # -- SIP dialog / session timer --------------------------------------
     def set_dialog(self, remote_uri, to_tag, local_sdp,
@@ -269,22 +420,17 @@ class Call:
         remote target (Contact), Route = dialog route set, From/To =
         dialog identities/tags. ACK with an explicit CSeq must not
         advance the dialog CSeq sequence."""
-        saved_cseq = self.client.cseq
-        saved_call_id = self.client.call_id
-        if self.dialog_call_id:
-            self.client.call_id = self.dialog_call_id
-        try:
-            sent_cseq = self.client.request(
-                method, self.dialog_uri, headers, body=body, auth=auth,
-                to_uri=self.dialog_to_uri, to_tag=self.dialog_to_tag,
-                cseq=cseq, auth_header=auth_header,
-                routes=self.route_set,
-                from_uri=self.dialog_from_uri,
-                from_tag=self.dialog_from_tag)
-        finally:
-            self.client.call_id = saved_call_id
-            if method == "ACK" and cseq is not None:
-                self.client.cseq = saved_cseq
+        # Explicit identity, no field swapping (audit A10): a
+        # concurrent REGISTER refresh can never leak its Call-ID
+        # into this dialog request, or vice versa.
+        sent_cseq = self.client.request(
+            method, self.dialog_uri, headers, body=body, auth=auth,
+            to_uri=self.dialog_to_uri, to_tag=self.dialog_to_tag,
+            cseq=cseq, auth_header=auth_header,
+            routes=self.route_set,
+            from_uri=self.dialog_from_uri,
+            from_tag=self.dialog_from_tag,
+            call_id=self.dialog_call_id or self.client.call_id)
         print(f"SIP -> {method} host={uri_host(self.dialog_uri)} "
               f"routes={len(self.route_set)} cseq={sent_cseq}",
               file=sys.stderr)
@@ -338,7 +484,8 @@ class Call:
         cseq = self.dialog_request(method, headers, body=body, auth=auth,
                                    auth_header=auth_header)
         self._pending = {"method": method, "cseq": cseq, "kind": "refresh",
-                         "auth_tried": auth is not None, "min_se": min_se}
+                         "auth_tried": auth is not None, "min_se": min_se,
+                         "deadline": time.time() + 10}
         print(f"SIP -> {method} (session refresh, cseq={cseq})",
               file=sys.stderr)
 
@@ -349,20 +496,19 @@ class Call:
         restored around the send; the response is handled by the watcher
         (sole receiver on the socket)."""
         client = self.client
-        saved = (client.call_id, client.from_tag, client.cseq)
         if self._reg_ids is None:
             self._reg_ids = (uuid.uuid4().hex, uuid.uuid4().hex[:12],
                              random.randint(1, 10000))
-        client.call_id, client.from_tag, client.cseq = self._reg_ids
-        try:
-            cseq = client.request(
-                "REGISTER", f"sip:{client.domain}", {"Expires": "3600"},
-                auth=auth, to_uri=client.aor, auth_header=auth_header,
-                contact=client._register_contact())
-            self._reg_ids = (client.call_id, client.from_tag, client.cseq)
-        finally:
-            client.call_id, client.from_tag, client.cseq = saved
-        self._pending_reg = {"cseq": cseq, "auth_tried": auth is not None}
+        reg_call_id, reg_from_tag, reg_cseq = self._reg_ids
+        reg_cseq += 1
+        self._reg_ids = (reg_call_id, reg_from_tag, reg_cseq)
+        cseq = client.request(
+            "REGISTER", f"sip:{client.domain}", {"Expires": "3600"},
+            auth=auth, to_uri=client.aor, auth_header=auth_header,
+            contact=client._register_contact(), call_id=reg_call_id,
+            from_tag=reg_from_tag, cseq=reg_cseq)
+        self._pending_reg = {"cseq": cseq, "auth_tried": auth is not None,
+                             "deadline": time.time() + 10}
         print(f"SIP -> REGISTER (refresh, cseq={cseq})", file=sys.stderr)
 
     def _reregister_due(self):
@@ -447,6 +593,18 @@ class Call:
                 self.dialog_request("ACK", cseq=pending["cseq"])
             self._pending = None
             return
+        if msg.status == 491:
+            # Glare: peer is refreshing too. Wait a random 2-4s and
+            # retry UPDATE; escalating to re-INVITE worsens glare
+            # (audit A8).
+            self._pending = None
+            period = max(20.0, min((self.session_interval or 180) / 2.0,
+                                   60.0))
+            self._last_refresh = time.time() - period \
+                + random.uniform(2, 4)
+            print("491 glare on refresh; retrying UPDATE after backoff",
+                  file=sys.stderr)
+            return
         if msg.status and msg.status >= 300:
             print(f"Session refresh {method} failed: {msg.status} "
                   f"{msg.reason}", file=sys.stderr)
@@ -456,15 +614,30 @@ class Call:
                 print("Falling back to re-INVITE refresh", file=sys.stderr)
                 self._send_refresh(method="INVITE")
 
+    def _dialog_matches(self, msg):
+        """In-dialog request must match this dialog's Call-ID and
+        tags (audit A11): any BYE must not end the call, any
+        re-INVITE must not rewrite media (hijack). Unknown dialog
+        identity (legacy/test paths) skips the check."""
+        if self.dialog_call_id and \
+                msg.header("call-id") != self.dialog_call_id:
+            return False
+        def _tag(value):
+            m = re.search(r";tag=([^;>\s]+)", value or "")
+            return m.group(1) if m else None
+        from_tag = _tag(msg.header("from"))
+        if self.dialog_to_tag and from_tag and \
+                from_tag != self.dialog_to_tag:
+            return False
+        to_tag = _tag(msg.header("to"))
+        if self.dialog_from_tag and to_tag and \
+                to_tag != self.dialog_from_tag:
+            return False
+        return True
+
     def _handle_request(self, msg):
         method = msg.start_line.split(" ", 1)[0].upper()
-        if method == "BYE":
-            try:
-                self.client.respond(msg, 200, "OK")
-            except OSError:
-                pass
-            self.ended.set()
-        elif method == "INVITE" and self.ended.is_set():
+        if method == "INVITE" and self.ended.is_set():
             # A NEW inbound call racing the old dialog's watcher:
             # stash it for the listen loop instead of answering it
             # as a session refresh on the dead dialog.
@@ -473,22 +646,83 @@ class Call:
                 pending = self.client._pending_invites = []
             pending.append(msg)
             print("Stashed new INVITE for listen loop", file=sys.stderr)
+            return
+        if method in ("BYE", "INVITE", "UPDATE") \
+                and not self._dialog_matches(msg):
+            # Not our dialog: 481 for BYE/UPDATE, 486 for a new
+            # INVITE while busy (call-waiting is not supported).
+            try:
+                self.client.respond(
+                    msg, 486 if method == "INVITE" else 481,
+                    "Busy Here" if method == "INVITE"
+                    else "Call/Transaction Does Not Exist")
+            except OSError:
+                pass
+            print(f"Rejected {method} for non-matching dialog",
+                  file=sys.stderr)
+            return
+        if method in ("BYE", "INVITE", "UPDATE"):
+            # Remote CSeq monotonicity (replayed requests rejected;
+            # a retransmitted re-INVITE with the same CSeq is
+            # re-answered below).
+            try:
+                remote_cseq = int(msg.header("cseq").split()[0])
+            except (ValueError, IndexError):
+                remote_cseq = None
+            if remote_cseq is not None and self._remote_cseq is not None:
+                if remote_cseq < self._remote_cseq or (
+                        remote_cseq == self._remote_cseq
+                        and method == "BYE"):
+                    try:
+                        self.client.respond(msg, 400, "Bad Request")
+                    except OSError:
+                        pass
+                    return
+            if remote_cseq is not None:
+                self._remote_cseq = max(remote_cseq,
+                                        self._remote_cseq or 0)
+        if method == "BYE":
+            try:
+                self.client.respond(msg, 200, "OK")
+            except OSError:
+                pass
+            self.ended.set()
         elif method in ("INVITE", "UPDATE"):
-            # Session refresh (or media renegotiation) from the peer:
-            # answer 200 with our current SDP so the dialog survives.
+            # Session refresh (or media renegotiation) from the peer.
             seconds, refresher = parse_session_expires(
                 msg.header("session-expires"))
             if seconds:
                 self.session_interval = seconds
                 self.session_refresher = refresher
             if msg.body:
-                ip, port, payloads = parse_sdp(msg.body)
-                if ip and port:
-                    self.remote = (ip, port)
-                    if 0 not in payloads and 8 in payloads:
-                        self.codec, self.payload_type = "PCMA", 8
-                    elif 0 in payloads:
-                        self.codec, self.payload_type = "PCMU", 0
+                # Codec renegotiation incl. the re-INVITE trap: if
+                # the peer re-offers opus/G.711, switch encoder,
+                # decoder, frame size AND our answer SDP together
+                # before responding — never answer stale SDP while
+                # switching media, or vice versa.
+                parsed = parse_sdp_audio(msg.body) \
+                    if parse_sdp_audio else None
+                choice = choose_codec(parsed) if parsed else None
+                if not parsed or not choice or not parsed["ip"] \
+                        or not parsed["port"]:
+                    try:
+                        self.client.respond(
+                            msg, 488, "Not Acceptable Here")
+                    except OSError:
+                        pass
+                    print(f"Rejected {method} with unsupported/invalid "
+                          "SDP media", file=sys.stderr)
+                    return
+                self.remote = (parsed["ip"], parsed["port"])
+                if choice != (self.codec, self.payload_type):
+                    self._flush_out()
+                    self.set_codec(*choice)
+                    media_ip, media_port = self.media_address()
+                    self.local_sdp = build_sdp(
+                        self.client.username, media_ip, media_port,
+                        chosen=choice)
+                    print(f"Codec renegotiated to {choice[0]} "
+                          f"pt={choice[1]}", file=sys.stderr)
             contact = uri_of(msg.header("contact"))
             if contact:
                 self.dialog_uri = contact
@@ -546,10 +780,17 @@ class Call:
     def _sip_watcher(self):
         """Sole SIP receiver in-dialog: answers peer requests (incl.
         session-timer re-INVITE/UPDATE), sends our own refreshes and
-        re-REGISTERs on schedule. This is what keeps long calls alive."""
+        re-REGISTERs on schedule. This is what keeps long calls alive.
+        Broad exception guard (audit A6): a malformed message must
+        never kill this thread silently."""
         while not self.stop.is_set() and not self.ended.is_set():
             try:
                 msg = self.client.receive(timeout=0.2)
+            except ConnectionClosed:
+                print("SIP connection closed; ending call",
+                      file=sys.stderr)
+                self.ended.set()
+                break
             except OSError:
                 msg = None
             if msg is not None:
@@ -559,43 +800,85 @@ class Call:
                         self._handle_response(msg)
                     else:
                         self._handle_request(msg)
-                except OSError as exc:
-                    print(f"SIP watcher error: {exc}", file=sys.stderr)
+                except Exception as exc:  # noqa: BLE001 - watcher survives
+                    print(f"SIP watcher error: {type(exc).__name__}: {exc}",
+                          file=sys.stderr)
+                    try:
+                        if msg.status is None:
+                            self.client.respond(msg, 400, "Bad Request")
+                    except Exception:  # noqa: BLE001
+                        pass
             if self.ended.is_set() or self.stop.is_set():
                 break
             now = time.time()
+            # Pending refresh/REGISTER deadlines (audit A8): one lost
+            # response must not disable refreshes forever.
+            if self._pending and now > self._pending.get("deadline", now):
+                print("Session refresh response timeout; will retry",
+                      file=sys.stderr)
+                self._pending = None
+                self._last_refresh = now - max(
+                    20.0, min((self.session_interval or 180) / 2.0,
+                              60.0)) + 5
+            if self._pending_reg and \
+                    now > self._pending_reg.get("deadline", now):
+                print("REGISTER refresh response timeout; will retry",
+                      file=sys.stderr)
+                self._pending_reg = None
+                self.client.registered_at = now  # back off one period
             try:
                 if self.dialog_uri and not self._pending \
                         and self._refresh_due_in() <= 0:
                     self._send_refresh()
                 if not self._pending_reg and self._reregister_due():
                     self._send_reregister()
-            except OSError as exc:
+            except Exception as exc:  # noqa: BLE001
                 print(f"SIP refresh send error: {exc}", file=sys.stderr)
                 self._last_refresh = now  # back off one period
 
     def _sender(self):
-        silence = b"\x00" * self.FRAME
         next_tick = time.monotonic()
+        silence_cache = {}
         while not self.stop.is_set():
             try:
-                chunk, done = self._out.get_nowait()
+                chunk, done, _owner = self._out.get_nowait()
             except self._queue_mod.Empty:
-                chunk, done = silence, None
-            if chunk is not silence:
+                chunk, done = None, None
+            frame = self.FRAME
+            if chunk is None:
+                chunk = silence_cache.setdefault(frame, b"\x00" * frame)
+                is_silence = True
+            else:
+                is_silence = False
+                if len(chunk) != frame:
+                    # Frame queued under a previous codec: pad/trim
+                    # rather than crashing the encoder.
+                    chunk = (chunk + b"\x00" * frame)[:frame]
+            if not is_silence:
                 self.speaking.set()
                 self._speaking_until = time.time() + 0.04
             else:
                 self.speaking.clear()
-            payload = pcm16_to_g711(chunk, self.codec)
-            header = struct.pack(">BBHII", 0x80, self.payload_type,
-                                 self.seq, self.timestamp, self.ssrc)
             try:
-                self.rtp.sendto(header + payload, self.remote)
-            except OSError:
-                pass
-            self.seq = (self.seq + 1) % 65536
-            self.timestamp = (self.timestamp + 160) % (2**32)
+                if self.codec == "opus":
+                    payload = self._encoder.encode(chunk)
+                else:
+                    payload = pcm16_to_g711(chunk, self.codec)
+                packet = self._packetizer.packetize(
+                    payload,
+                    marker=(self._was_silence and not is_silence))
+                self._was_silence = is_silence
+                self.rtp.sendto(packet, self.remote)
+            except Exception as exc:  # noqa: BLE001 - audit A7
+                # Missing/invalid media address or encoder failure:
+                # log loudly and end the call cleanly instead of
+                # the thread dying silently (media stops, call hangs).
+                print(f"RTP sender error: {type(exc).__name__}: {exc}; "
+                      "ending call", file=sys.stderr, flush=True)
+                self.ended.set()
+                if done is not None:
+                    done.set()
+                return
             if done is not None:
                 done.set()
             next_tick += 0.02
@@ -610,6 +893,9 @@ class Call:
         buffer = bytearray()
         speech_at = None
         last_voice = None
+        voiced_frames = 0     # sample-count duration (audit B3):
+        continuation = False  # segment after a 7s cap emit
+        buffer_frames = 0     # wall-clock breaks under backlog
         noise_floor = 120.0
         loud_run = []  # packets while speaking, for barge-in
         while not self.stop.is_set():
@@ -624,13 +910,14 @@ class Call:
                 if packet is not None and rms(packet) > 900:
                     loud_run.append(packet)
                     if len(loud_run) >= 15:  # ~0.3s
-                        self._interrupt.set()
-                        self._flush_out()
                         buffer = bytearray(b"".join(loud_run))
+                        buffer_frames = len(loud_run)
+                        voiced_frames = len(loud_run)
                         speech_at = now - 0.3
                         last_voice = now
                         self.vad_speaking.set()
                         loud_run = []
+                        self._trigger_interrupt()
                 elif packet is not None:
                     loud_run = []
                 continue
@@ -639,42 +926,87 @@ class Call:
                 # No packets arriving: still endpoint on wall-clock.
                 if speech_at and last_voice \
                         and now - last_voice > self.SILENCE_END:
-                    self._emit(buffer, speech_at, last_voice)
+                    self._emit(buffer, speech_at, last_voice,
+                               voiced_frames, buffer_frames,
+                               min_speech=0.05 if continuation else None)
                     buffer, speech_at, last_voice = bytearray(), None, None
+                    voiced_frames = buffer_frames = 0
+                    continuation = False
                     self.vad_speaking.clear()
                 continue
             level = rms(packet)
-            threshold = max(350.0, noise_floor * 3)
+            # Threshold capped: steady noise must not poison the
+            # floor until quiet speech is dropped (audit B2 interim;
+            # proper AEC/VAD is the real fix).
+            threshold = max(350.0, min(noise_floor * 3, 450.0))
             if level > threshold:
                 if speech_at is None:
                     buffer = bytearray(b"".join(pre_roll))
+                    buffer_frames = len(pre_roll)
+                    voiced_frames = 0
                     speech_at = now
                     self.vad_speaking.set()
                 buffer.extend(packet)
+                buffer_frames += 1
+                voiced_frames += 1
                 last_voice = now
             elif speech_at is not None:
                 buffer.extend(packet)
+                buffer_frames += 1
                 if now - last_voice > self.SILENCE_END:
-                    self._emit(buffer, speech_at, last_voice)
+                    self._emit(buffer, speech_at, last_voice,
+                               voiced_frames, buffer_frames,
+                               min_speech=0.05 if continuation else None)
                     buffer, speech_at, last_voice = bytearray(), None, None
+                    voiced_frames = buffer_frames = 0
+                    continuation = False
                     self.vad_speaking.clear()
                 # else: still in utterance; vad_speaking stays set so
                 # collect_combined can wait for a resumed segment.
             else:
-                noise_floor = 0.95 * noise_floor + 0.05 * level
+                noise_floor = 0.98 * noise_floor + 0.02 * level
                 pre_roll.append(packet)
-            if speech_at and now - speech_at > 30:  # cap runaway utterance
-                self._emit(buffer, speech_at, last_voice or now)
-                buffer, speech_at, last_voice = bytearray(), None, None
-                self.vad_speaking.clear()
+            if speech_at and voiced_frames >= 300:
+                # 6s segment cap (incremental STT): emit while he is
+                # still speaking so the segment transcribes in
+                # parallel behind his speech. A 40s utterance must
+                # NEVER be transcribed serially after it ends (live
+                # 2026-12-28: 75s STT, empty call). Continuation
+                # keeps vad_speaking set so collect_combined waits
+                # and recombines segments into one turn; if speech
+                # actually stopped, the silence endpoint below
+                # clears it within SILENCE_END.
+                self._emit(buffer, speech_at, last_voice or now,
+                           voiced_frames, buffer_frames)
+                buffer = bytearray()
+                buffer_frames = 0
+                voiced_frames = 0
+                continuation = True
+                speech_at = now
+                last_voice = now
 
-    def _emit(self, buffer, speech_at, last_voice):
-        if buffer and last_voice - speech_at >= self.MIN_SPEECH:
-            # Trim endpoint silence to 0.15s tail (buffer holds 0.4s
-            # pre-roll + speech + SILENCE_END tail): less STT audio,
-            # less hallucination surface.
-            keep_s = 0.4 + (last_voice - speech_at) + 0.15
-            pcm = bytes(buffer[:int(keep_s * 16000)])
+    def _emit(self, buffer, speech_at, last_voice,
+              voiced_frames=None, buffer_frames=None, min_speech=None):
+        # Duration from sample count when available (backlog-proof);
+        # wall-clock only as fallback for direct callers.
+        voiced_s = (voiced_frames * 0.02 if voiced_frames is not None
+                    else last_voice - speech_at)
+        if buffer and voiced_s >= (min_speech or self.MIN_SPEECH):
+            # Trim endpoint silence to a 0.15s tail: less STT audio,
+            # less hallucination surface. Buffer = 0.4s pre-roll +
+            # speech + SILENCE_END tail, all 20ms frames.
+            frame_bytes = self.FRAME
+            if buffer_frames:
+                keep_frames = min(buffer_frames,
+                                  20 + voiced_frames + 8)
+                # trailing silence frames actually in buffer:
+                trailing = buffer_frames - 20 - voiced_frames
+                if trailing > 8:
+                    keep_frames = buffer_frames - (trailing - 8)
+                pcm = bytes(buffer[:keep_frames * frame_bytes])
+            else:
+                keep_s = 0.4 + voiced_s + 0.15
+                pcm = bytes(buffer[:int(keep_s * getattr(self, "sample_rate", 8000) * 2)])
             # (pcm, speech_start, speech_end, emitted_at) for timing logs
             self._utterances.put(
                 (pcm, speech_at, last_voice, time.time()))
@@ -684,45 +1016,79 @@ class Call:
                 except Exception:  # noqa: BLE001 - STT hook must not kill VAD
                     pass
 
-    def _flush_out(self):
+    def _flush_out(self, except_owner=None):
+        flushed = []
         while True:
             try:
-                _, done = self._out.get_nowait()
+                _chunk, done, owner = self._out.get_nowait()
             except self._queue_mod.Empty:
-                return
+                break
+            if except_owner is not None and owner == except_owner:
+                flushed.append((_chunk, done, owner))
+                continue
+            if owner is not None:
+                self._flushed_owners.add(owner)
             if done is not None:
                 done.set()
+        for item in flushed:
+            self._out.put(item)
 
     # -- public ----------------------------------------------------------
-    def send_pcm(self, pcm: bytes):
-        """Play PCM; returns when played or interrupted by barge-in."""
+    def send_pcm(self, pcm: bytes, preempt=True):
+        """Play PCM at self.sample_rate; newest speech pre-empts
+        queued filler (audit B5). Returns "played" / "interrupted"
+        (barge-in during THIS playback) / "flushed" (pre-empted by
+        newer speech) / "ended". Callers must only claim delivery
+        on "played" (audit A4)."""
         if not self._started:
             self.start_recorder()
-        # NOTE: do not clear _interrupt here: a barge-in during the
-        # filler must not let the reply talk over Hiten. It is cleared
-        # when the barge-in utterance is consumed (next_utterance*).
+        gen_at_start = self._interrupt_gen
+        was_interrupt_set = self._interrupt.is_set()
         done = threading.Event()
-        frames = [pcm[i:i + self.FRAME]
-                  for i in range(0, len(pcm), self.FRAME)] or [b""]
-        for i, chunk in enumerate(frames):
-            if len(chunk) < self.FRAME:
-                chunk += b"\x00" * (self.FRAME - len(chunk))
-            self._out.put((chunk, done if i == len(frames) - 1 else None))
+        with self._send_lock:
+            if not preempt and (not self._out.empty()
+                                or self.speaking.is_set()):
+                # Filler/ack arriving after the reply started must
+                # never flush or talk over it.
+                return "flushed"
+            self._play_owner += 1
+            owner = self._play_owner
+            if preempt:
+                self._flush_out()  # reply cuts remaining filler now
+            frames = [pcm[i:i + self.FRAME]
+                      for i in range(0, len(pcm), self.FRAME)] or [b""]
+            for i, chunk in enumerate(frames):
+                if len(chunk) < self.FRAME:
+                    chunk += b"\x00" * (self.FRAME - len(chunk))
+                self._out.put((chunk,
+                               done if i == len(frames) - 1 else None,
+                               owner))
         while not done.wait(0.05):
-            if self._interrupt.is_set() or self.stop.is_set() \
-                    or self.ended.is_set():
+            if self._interrupt_gen > gen_at_start or (
+                    not was_interrupt_set and self._interrupt.is_set()):
+                self._flush_out(except_owner=None)
+                return "interrupted"
+            if self.stop.is_set() or self.ended.is_set():
                 self._flush_out()
-                return
+                return "ended"
+        if owner in self._flushed_owners:
+            self._flushed_owners.discard(owner)
+            return "flushed"
+        return "played"
 
     def queue_pcm(self, pcm: bytes):
-        """Enqueue PCM for playback without blocking (chunked reply)."""
+        """Enqueue PCM for playback without blocking (chunked reply).
+        Input must be at self.sample_rate."""
         if not self._started:
             self.start_recorder()
-        for i in range(0, len(pcm), self.FRAME):
-            chunk = pcm[i:i + self.FRAME]
-            if len(chunk) < self.FRAME:
-                chunk += b"\x00" * (self.FRAME - len(chunk))
-            self._out.put((chunk, None))
+        with self._send_lock:
+            self._play_owner += 1
+            owner = self._play_owner
+            for i in range(0, len(pcm), self.FRAME):
+                chunk = pcm[i:i + self.FRAME]
+                if len(chunk) < self.FRAME:
+                    chunk += b"\x00" * (self.FRAME - len(chunk))
+                self._out.put((chunk, None, owner))
 
     def flush_playback(self):
         """Drop queued-but-unplayed audio (e.g. filler) so a reply
@@ -730,7 +1096,10 @@ class Call:
         self._flush_out()
 
     def say(self, text: str, hinglish: bool):
-        self.send_pcm(speak_pcm(text, hinglish))
+        from goodbye import phoneticize_for_tts
+        text = phoneticize_for_tts(text, "hi" if hinglish else "en")
+        return self.send_pcm(speak_pcm(text, hinglish,
+                                       rate=self.sample_rate))
 
     def next_utterance(self, client, deadline):
         """Next queued utterance PCM, or None on BYE/deadline."""
@@ -759,7 +1128,10 @@ class Call:
                 return None
             try:
                 item = self._utterances.get(timeout=0.2)
-                self._interrupt.clear()  # barge-in speech consumed
+                # NOTE: _interrupt is NOT cleared here (audit A4):
+                # consuming a pre-barge-in utterance must not cancel
+                # the barge-in. Generation tagging in send_pcm is
+                # the authority; the event is legacy signalling.
                 return item
             except self._queue_mod.Empty:
                 continue
@@ -785,16 +1157,16 @@ def converse(client, call, greeting, greeting_hinglish, max_seconds, log):
     if BRAIN is None:
         # Answer instantly with the pre-recorded greeting while the brain
         # finishes loading, then start conversing.
-        call.speaking.set()
+        greeting_file = ("greeting48-inbound.wav"
+                         if call.sample_rate == 48000
+                         else "greeting-inbound.wav")
         try:
-            with wave.open("greeting-inbound.wav", "rb") as wav:
-                call.send_pcm(wav.readframes(wav.getnframes()))
+            with open(greeting_file, "rb") as f:
+                call.send_pcm(wav_to_pcm(f.read(), call.sample_rate))
         except OSError:
             pass
-        call.speaking.clear()
         while BRAIN is None and time.time() < deadline:
-            call.send_pcm(b"\x00" * 320)
-            time.sleep(0.02)
+            time.sleep(0.05)
     call.say(greeting, greeting_hinglish)
     log.append({"role": "assistant", "text": greeting})
     while time.time() < deadline:
@@ -803,24 +1175,38 @@ def converse(client, call, greeting, greeting_hinglish, max_seconds, log):
             break
         # Instant filler in Corry's own voice so the call never goes blank
         # while STT + LLM think.
-        call.speaking.set()
         try:
-            with wave.open("filler.wav", "rb") as wav:
-                call.send_pcm(wav.readframes(wav.getnframes()))
+            with open("filler.wav", "rb") as f:
+                call.send_pcm(wav_to_pcm(f.read(), call.sample_rate),
+                              preempt=False)
         except OSError:
             pass
-        call.speaking.clear()
-        text, language = BRAIN.transcribe(pcm)
-        print(f"Hiten ({language}): {text}", file=sys.stderr)
+        text, language = BRAIN.transcribe(pcm, rate=call.sample_rate)
+        # No transcript/reply text in logs (audit A2).
+        print(f"caller turn ({language}, {len(text)} chars)",
+              file=sys.stderr)
         if not text:
             continue
         log.append({"role": "user", "text": text, "language": language})
+        from goodbye import detect_goodbye, pick_signoff
+        gb = detect_goodbye(text, language)
+        if gb.is_goodbye and not gb.has_task:
+            signoff = pick_signoff(gb.language)
+            log.append({"role": "assistant", "text": signoff["chat"]})
+            try:
+                wav_name = (signoff["wav48"]
+                            if call.sample_rate == 48000
+                            else signoff["wav"])
+                with open(wav_name, "rb") as f:
+                    call.send_pcm(wav_to_pcm(f.read(),
+                                             call.sample_rate))
+            except OSError:
+                call.say(signoff["tts"], gb.language == "hi")
+            break
         answer = BRAIN.reply(text, language)
-        print(f"Corry: {answer}", file=sys.stderr)
         log.append({"role": "assistant", "text": answer})
         call.say(answer, language in ("hi", "ur"))
-        if any(w in text.lower() for w in
-               ("bye", "goodbye", "that's all", "bas itna", "rakhta hoon")):
+        if gb.is_goodbye:
             break
     call.stop.set()
     return {"answered": True, "turns": len(log),
@@ -836,7 +1222,7 @@ def main():
     parser.add_argument("--config", required=True)
     parser.add_argument("mode", choices=["listen", "call"])
     parser.add_argument("--greeting", default=(
-        "Hi Hiten, Corry here. Boliye, kya kaam hai?"))
+        "Hi Hittin, Corry here. Boliye, kya kaam hai?"))
     parser.add_argument("--wait-seconds", type=int, default=600)
     parser.add_argument("--max-seconds", type=int, default=600)
     args = parser.parse_args()
@@ -868,19 +1254,31 @@ def main():
         if invite is None:
             print(json.dumps({"answered": False, "reason": "no inbound call"}))
             return 2
-        remote_ip, remote_port, payloads = parse_sdp(invite.body)
-        codec = "PCMU" if 0 in payloads else "PCMA"
-        call = Call(client, remote_ip, remote_port, codec)
+        # Caller allowlist (audit A3): the legacy converse path has
+        # no screening, so strangers are rejected here; screened
+        # calls go through relay.py.
+        from screening import is_hiten
+        caller_uri = uri_of(invite.header("from")) or ""
+        if not is_hiten(caller_uri):
+            print(f"Rejected non-allowlisted caller "
+                  f"hash={_caller_hash(caller_uri)}", file=sys.stderr)
+            client.respond(invite, 603, "Decline")
+            print(json.dumps({"answered": False,
+                              "reason": "caller not allowlisted"}))
+            return 2
+        parsed = parse_sdp_audio(invite.body) if parse_sdp_audio else None
+        choice = choose_codec(parsed) if parsed else None
+        if not parsed or not choice or not parsed["ip"] \
+                or not parsed["port"]:
+            client.respond(invite, 488, "Not Acceptable Here")
+            print(json.dumps({"answered": False,
+                              "reason": "no supported codec/media"}))
+            return 2
+        call = Call(client, parsed["ip"], parsed["port"], choice[0],
+                    payload_type=choice[1])
         media_ip, media_port = call.media_address()
-        pt = call.payload_type
-        sdp = "\r\n".join([
-            "v=0",
-            f"o={client.username} {int(time.time())} {int(time.time())} IN IP4 {media_ip}",
-            "s=Corry call", f"c=IN IP4 {media_ip}", "t=0 0",
-            f"m=audio {media_port} RTP/AVP {pt} 101",
-            f"a=rtpmap:{pt} {codec}/8000",
-            "a=rtpmap:101 telephone-event/8000",
-            "a=fmtp:101 0-16", "a=ptime:20", "a=sendrecv", ""])
+        sdp = build_sdp(client.username, media_ip, media_port,
+                        chosen=choice)
         to_tag = uuid.uuid4().hex[:12]
         seconds, refresher = parse_session_expires(
             invite.header("session-expires"))
@@ -904,7 +1302,8 @@ def main():
         result = converse(client, call, args.greeting, True,
                           args.max_seconds, log)
         result["inbound"] = True
-        result["caller"] = invite.header("from")
+        result["caller_hash"] = _caller_hash(
+            uri_of(invite.header("from")) or "")
     else:
         # Outbound: reuse SipClient.call plumbing is batch-only, so place
         # the INVITE here with the same auth handling via a greeting file
@@ -926,14 +1325,7 @@ def outbound(client, cfg, args, log):
     # Provisional Call to allocate RTP port for SDP; remote filled later.
     call = Call(client, "0.0.0.0", 9, "PCMU")
     media_ip, media_port = call.media_address()
-    sdp = "\r\n".join([
-        "v=0",
-        f"o={client.username} {int(time.time())} {int(time.time())} IN IP4 {media_ip}",
-        "s=Corry call", f"c=IN IP4 {media_ip}", "t=0 0",
-        f"m=audio {media_port} RTP/AVP 0 8 101",
-        "a=rtpmap:0 PCMU/8000", "a=rtpmap:8 PCMA/8000",
-        "a=rtpmap:101 telephone-event/8000",
-        "a=fmtp:101 0-16", "a=ptime:20", "a=sendrecv", ""])
+    sdp = build_sdp(client.username, media_ip, media_port)
     timer_headers = {"Supported": "timer",
                      "Session-Expires": "180;refresher=uac", "Min-SE": "90"}
     invite_cseq = client.request("INVITE", target, timer_headers, body=sdp,
@@ -941,11 +1333,18 @@ def outbound(client, cfg, args, log):
     invite_branch = client.last_branch
     deadline = time.time() + 60
     to_tag = None
+    auth_tries = 0
     while time.time() < deadline:
-        msg = client.receive(timeout=max(1, deadline - time.time()))
+        try:
+            msg = client.receive(timeout=max(1, deadline - time.time()))
+        except ConnectionClosed:
+            break
         if msg is None:
             break
         if msg.status in (401, 407):
+            auth_tries += 1
+            if auth_tries > 2:
+                break
             header = ("Proxy-Authenticate" if msg.status == 407
                       else "WWW-Authenticate")
             challenge = msg.header(header)
@@ -964,11 +1363,19 @@ def outbound(client, cfg, args, log):
             continue
         if msg.status == 200:
             to_tag = client._tag_of(msg.header("to"))
-            remote_ip, remote_port, payloads = parse_sdp(msg.body)
-            call.remote = (remote_ip, remote_port)
-            if 0 not in payloads and 8 in payloads:
-                call.codec = "PCMA"
-                call.payload_type = 8
+            parsed = parse_sdp_audio(msg.body) \
+                if parse_sdp_audio else None
+            choice = choose_codec(parsed) if parsed else None
+            if not parsed or not choice or not parsed["ip"] \
+                    or not parsed["port"]:
+                print("200 OK with no supported codec/media; BYE",
+                      file=sys.stderr)
+                return {"answered": False, "status": 488,
+                        "reason": "no supported codec in answer"}
+            call.remote = (parsed["ip"], parsed["port"])
+            call.set_codec(*choice)
+            print(f"TIMING codec codec={choice[0]} pt={choice[1]} "
+                  f"rate={call.sample_rate}", file=sys.stderr)
             seconds, refresher = parse_session_expires(
                 msg.header("session-expires"))
             call.set_dialog(target, to_tag, sdp,
