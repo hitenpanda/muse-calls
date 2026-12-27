@@ -111,6 +111,16 @@ def g711_to_pcm16(data: bytes, codec: str) -> bytes:
 
 # ---------------------------------------------------------------- SIP parsing
 
+_COMPACT_HEADERS = {
+    "a": "accept-contact", "b": "referred-by", "c": "content-type",
+    "d": "request-disposition", "e": "content-encoding",
+    "f": "from", "i": "call-id", "j": "reject-contact",
+    "k": "supported", "l": "content-length", "m": "contact",
+    "o": "event", "r": "refer-to", "s": "subject", "t": "to",
+    "u": "allow-events", "v": "via", "x": "session-expires",
+}
+
+
 class SipMessage:
     def __init__(self, raw: bytes):
         text = raw.decode("utf-8", "replace")
@@ -118,10 +128,17 @@ class SipMessage:
         lines = head.split("\r\n")
         self.start_line = lines[0] if lines else ""
         self.headers = {}
+        last_name = None
         for line in lines[1:]:
+            if line[:1] in (" ", "\t") and last_name:  # folded header
+                self.headers[last_name][-1] += " " + line.strip()
+                continue
             if ":" in line:
                 name, value = line.split(":", 1)
-                self.headers.setdefault(name.strip().lower(), []).append(value.strip())
+                name = name.strip().lower()
+                name = _COMPACT_HEADERS.get(name, name)
+                self.headers.setdefault(name, []).append(value.strip())
+                last_name = name
         self.body = body
         m = re.match(r"SIP/2\.0 (\d+) (.*)", self.start_line)
         self.status = int(m.group(1)) if m else None
@@ -139,18 +156,25 @@ def parse_digest_challenge(value: str) -> dict:
 def digest_response(username, password, method, uri, challenge, cnonce, nc="00000001"):
     realm = challenge.get("realm", "")
     nonce = challenge.get("nonce", "")
-    qop = challenge.get("qop", "")
-    ha1 = hashlib.md5(f"{username}:{realm}:{password}".encode()).hexdigest()
-    ha2 = hashlib.md5(f"{method}:{uri}".encode()).hexdigest()
+    # qop: prefer "auth"; NEVER pick auth-int (needs a body hash we
+    # do not compute — picking it guarantees a rejected response).
+    offered = [q.strip() for q in challenge.get("qop", "").split(",")]
+    qop = "auth" if "auth" in offered else ""
+    algorithm = (challenge.get("algorithm") or "MD5").strip()
+    hashfn = hashlib.sha256 if algorithm.upper().startswith("SHA-256") \
+        else hashlib.md5
+    ha1 = hashfn(f"{username}:{realm}:{password}".encode()).hexdigest()
+    if algorithm.lower().endswith("-sess"):
+        ha1 = hashfn(f"{ha1}:{nonce}:{cnonce}".encode()).hexdigest()
+    ha2 = hashfn(f"{method}:{uri}".encode()).hexdigest()
     if qop:
-        qop = qop.split(",")[0].strip()
-        resp = hashlib.md5(
+        resp = hashfn(
             f"{ha1}:{nonce}:{nc}:{cnonce}:{qop}:{ha2}".encode()).hexdigest()
     else:
-        resp = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode()).hexdigest()
+        resp = hashfn(f"{ha1}:{nonce}:{ha2}".encode()).hexdigest()
     parts = [
         f'username="{username}"', f'realm="{realm}"', f'nonce="{nonce}"',
-        f'uri="{uri}"', f'response="{resp}"', "algorithm=MD5",
+        f'uri="{uri}"', f'response="{resp}"', f"algorithm={algorithm}",
     ]
     if challenge.get("opaque"):
         parts.append(f'opaque="{challenge["opaque"]}"')
@@ -160,17 +184,43 @@ def digest_response(username, password, method, uri, challenge, cnonce, nc="0000
 
 
 def parse_sdp(body: str):
-    """Return (ip, port, [payload types]) from an SDP answer."""
-    ip, port, payloads = None, None, []
-    for line in body.splitlines():
+    """Return (ip, port, [payload types]) from an SDP answer.
+
+    Validated (audit A6/A7): a malformed port or non-IP address
+    yields (None, None, []) instead of raising / poisoning the
+    media address. The c= line that counts is the session-level
+    one or the audio section's — a later video section must not
+    overwrite the audio address."""
+    import ipaddress
+    session_ip, audio_ip, port, payloads = None, None, None, []
+    section = None
+    for line in (body or "").splitlines():
         line = line.strip()
-        if line.startswith("c=IN IP4 "):
-            ip = line.split()[-1]
-        elif line.startswith("m=audio "):
-            parts = line.split()
-            if len(parts) >= 4:
-                port = int(parts[1])
-                payloads = [int(p) for p in parts[3:] if p.isdigit()]
+        if line.startswith("m="):
+            section = line[2:].split(" ", 1)[0]
+            if section == "audio":
+                parts = line.split()
+                if len(parts) >= 4:
+                    try:
+                        port = int(parts[1])
+                    except ValueError:
+                        return None, None, []
+                    if not 0 < port < 65536:
+                        return None, None, []
+                    payloads = [int(p) for p in parts[3:] if p.isdigit()]
+        elif line.startswith("c=IN IP4 "):
+            addr = line.split()[-1]
+            try:
+                ipaddress.IPv4Address(addr)
+            except ValueError:
+                continue
+            if section is None:
+                session_ip = addr
+            elif section == "audio":
+                audio_ip = addr
+    ip = audio_ip or session_ip
+    if ip is None or port is None:
+        return None, None, []
     return ip, port, payloads
 
 
@@ -246,7 +296,9 @@ def log_sip(msg, direction="<-"):
     """One-line diagnostic for every SIP message (session-timer debugging)."""
     if msg is None:
         return
-    what = msg.start_line
+    # Redact URIs: run logs on the public repo are public, and the
+    # Request-URI / From identify the caller (audit A2).
+    what = re.sub(r"sip:[^@\s>]+@", "sip:<redacted>@", msg.start_line)
     extra = []
     for name in ("session-expires", "min-se", "expires", "supported",
                  "require", "cseq"):
@@ -266,8 +318,11 @@ def stun_public_address(sock, server="stun.linphone.org", port=3478, timeout=3):
         request = struct.pack(">HH", 0x0001, 0) + b"\x21\x12\xa4\x42" + txn
         sock.settimeout(timeout)
         sock.sendto(request, (server, port))
-        data, _ = sock.recvfrom(2048)
-        if len(data) < 20:
+        data, _addr = sock.recvfrom(2048)
+        # Verify magic cookie + transaction id: an unverified STUN
+        # response lets anyone redirect our media (audit B17).
+        if len(data) < 20 or data[4:8] != b"\x21\x12\xa4\x42" \
+                or data[8:20] != txn:
             return None
         offset = 20
         while offset + 4 <= len(data):
@@ -288,6 +343,39 @@ def stun_public_address(sock, server="stun.linphone.org", port=3478, timeout=3):
 
 # ---------------------------------------------------------------- client
 
+def _resample_pcm(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
+    """Linear resample s16 mono between any rates (batch paths)."""
+    if src_rate == dst_rate or not pcm:
+        return pcm
+    try:
+        from opus_media import downsample, upsample
+        if dst_rate > src_rate:
+            return upsample(pcm, src_rate, dst_rate)
+        if src_rate % dst_rate == 0:
+            return downsample(pcm, src_rate, dst_rate)
+        return upsample(pcm, src_rate, dst_rate)  # linear, ratio < 1
+    except Exception:  # noqa: BLE001 - opus_media missing: nearest
+        import array
+        samples = array.array("h")
+        samples.frombytes(pcm[:len(pcm) // 2 * 2])
+        ratio = src_rate / dst_rate
+        return array.array(
+            "h", [samples[min(int(i * ratio), len(samples) - 1)]
+                  for i in range(int(len(samples) / ratio))]).tobytes()
+
+
+def _caller_hash(uri) -> str:
+    """Short hash for logging a caller without printing the URI."""
+    import hashlib
+    return hashlib.sha256((uri or "").encode()).hexdigest()[:8]
+
+
+class ConnectionClosed(OSError):
+    """SIP transport EOF: distinguishable from a receive timeout
+    (audit A9). Callers must end the call / re-register instead of
+    refreshing a dead socket forever."""
+
+
 class SipClient:
     def __init__(self, cfg):
         self.username = cfg["username"]
@@ -304,6 +392,7 @@ class SipClient:
         self.local_ip = "127.0.0.1"
         self.local_port = 5060
         self._send_lock = threading.Lock()
+        self._request_lock = threading.Lock()  # identity + CSeq + send
         self.registered_expires = None   # seconds granted by registrar
         self.registered_at = None        # time.time() of last 200 OK
 
@@ -386,7 +475,7 @@ class SipClient:
             except (socket.timeout, TimeoutError):
                 return None
             if not chunk:
-                return None
+                raise ConnectionClosed("SIP connection closed by peer")
             if self.transport == "udp":
                 return SipMessage(chunk)
             self.buffer += chunk
@@ -394,8 +483,25 @@ class SipClient:
     def request(self, method, uri, extra_headers=None, body="", auth=None,
                 to_uri=None, to_tag=None, cseq=None,
                 auth_header="Authorization", branch=None, routes=None,
-                from_uri=None, from_tag=None, contact=None):
-        self.cseq = cseq if cseq is not None else self.cseq + 1
+                from_uri=None, from_tag=None, contact=None, call_id=None):
+        # Identity (Call-ID/From-tag/CSeq) is passed explicitly by
+        # dialog/REGISTER code and allocated+sent under one lock, so
+        # a concurrent BYE can never go out with REGISTER's Call-ID
+        # (audit A10). An explicit cseq (ACK) does not advance the
+        # dialog sequence.
+        with self._request_lock:
+            return self._request_locked(
+                method, uri, extra_headers, body, auth, to_uri, to_tag,
+                cseq, branch, routes, auth_header, from_uri, from_tag,
+                contact, call_id)
+
+    def _request_locked(self, method, uri, extra_headers, body, auth,
+                        to_uri, to_tag, cseq, branch, routes,
+                        auth_header, from_uri, from_tag, contact,
+                        call_id):
+        sent_cseq = cseq if cseq is not None else self.cseq + 1
+        if cseq is None:
+            self.cseq = sent_cseq
         to_value = f"<{to_uri or uri}>"
         if to_tag:
             to_value += f";tag={to_tag}"
@@ -410,8 +516,8 @@ class SipClient:
             f'From: "{self.display_name}" <{from_uri or self.aor}>'
             f";tag={from_tag or self.from_tag}",
             f"To: {to_value}",
-            f"Call-ID: {self.call_id}",
-            f"CSeq: {self.cseq} {method}",
+            f"Call-ID: {call_id or self.call_id}",
+            f"CSeq: {sent_cseq} {method}",
             f"Contact: {contact or self._contact()}",
             "User-Agent: CorrySIP/1.0",
         ]
@@ -423,7 +529,7 @@ class SipClient:
             lines.append("Content-Type: application/sdp")
         lines.append(f"Content-Length: {len(body.encode())}")
         self.send("\r\n".join(lines) + "\r\n\r\n" + body)
-        return self.cseq
+        return sent_cseq
 
     def _auth_for(self, challenge_value, method, uri):
         challenge = parse_digest_challenge(challenge_value)
@@ -473,21 +579,8 @@ class SipClient:
         print(f"RTP local port {rtp_port}, advertised {media_ip}:{media_port}",
               file=sys.stderr)
 
-        sdp = "\r\n".join([
-            "v=0",
-            f"o={self.username} {int(time.time())} {int(time.time())} IN IP4 {media_ip}",
-            "s=Corry call",
-            f"c=IN IP4 {media_ip}",
-            "t=0 0",
-            f"m=audio {media_port} RTP/AVP 0 8 101",
-            "a=rtpmap:0 PCMU/8000",
-            "a=rtpmap:8 PCMA/8000",
-            "a=rtpmap:101 telephone-event/8000",
-            "a=fmtp:101 0-16",
-            "a=ptime:20",
-            "a=sendrecv",
-            "",
-        ])
+        from opus_media import build_sdp
+        sdp = build_sdp(self.username, media_ip, media_port)
 
         self.call_id = uuid.uuid4().hex
         self.from_tag = uuid.uuid4().hex[:12]
@@ -529,7 +622,12 @@ class SipClient:
                 invite_branch = self.last_branch
                 continue
             if msg.status == 200:
-                remote = parse_sdp(msg.body)
+                from opus_media import choose_codec, parse_sdp_audio
+                parsed = parse_sdp_audio(msg.body)
+                choice = choose_codec(parsed)
+                remote = ((parsed["ip"], parsed["port"], choice)
+                          if parsed and choice and parsed["ip"]
+                          and parsed["port"] else None)
                 # ACK for 2xx is a new transaction (RFC 3261 13.2.2.4):
                 # Request-URI = Contact from the 200, Route = Record-Route
                 # reversed, CSeq = INVITE CSeq. ACKing the AOR instead
@@ -567,14 +665,18 @@ class SipClient:
             rtp_sock.close()
             return {"answered": False, "status": None, "reason": "no answer"}
 
-        remote_ip, remote_port, payloads = remote
-        codec = "PCMU" if 0 in payloads or not payloads else "PCMA"
-        payload_type = 0 if codec == "PCMU" else 8
-        print(f"Answered. Media {remote_ip}:{remote_port} codec {codec}",
-              file=sys.stderr)
+        remote_ip, remote_port, (codec, payload_type) = remote
+        rate = 48000 if codec == "opus" else 8000
+        print(f"Answered. Media port {remote_port} codec {codec} "
+              f"pt={payload_type} rate={rate}", file=sys.stderr)
 
         recorded = bytearray()
         stop = threading.Event()
+
+        encoder = decoder = None
+        if codec == "opus":
+            from opus_media import OpusDecoder, OpusEncoder
+            encoder, decoder = OpusEncoder(), OpusDecoder()
 
         def recorder():
             rtp_sock.settimeout(1)
@@ -585,10 +687,17 @@ class SipClient:
                     continue
                 except OSError:
                     break
-                if len(data) > 12 and (data[1] & 0x7F) in (0, 8):
-                    pt = data[1] & 0x7F
-                    recorded.extend(g711_to_pcm16(
-                        data[12:], "PCMU" if pt == 0 else "PCMA"))
+                from opus_media import parse_rtp
+                pkt = parse_rtp(data)
+                if pkt is None or pkt["pt"] != payload_type:
+                    continue
+                if codec == "opus":
+                    try:
+                        recorded.extend(decoder.decode(pkt["payload"]))
+                    except Exception:  # noqa: BLE001
+                        continue
+                else:
+                    recorded.extend(g711_to_pcm16(pkt["payload"], codec))
 
         thread = threading.Thread(target=recorder, daemon=True)
         thread.start()
@@ -600,13 +709,14 @@ class SipClient:
 
         def send_audio(pcm: bytes):
             nonlocal seq, timestamp
-            frame = 320  # 20 ms of 8 kHz 16-bit mono
+            frame = rate * 2 // 50  # 20 ms s16 mono at call rate
             next_tick = time.time()
             for i in range(0, len(pcm), frame):
                 chunk = pcm[i:i + frame]
                 if len(chunk) < frame:
                     chunk += b"\x00" * (frame - len(chunk))
-                payload = pcm16_to_g711(chunk, codec)
+                payload = (encoder.encode(chunk) if codec == "opus"
+                           else pcm16_to_g711(chunk, codec))
                 header = struct.pack(">BBHII", 0x80, payload_type, seq,
                                      timestamp, ssrc)
                 try:
@@ -614,7 +724,7 @@ class SipClient:
                 except OSError:
                     break
                 seq = (seq + 1) % 65536
-                timestamp = (timestamp + 160) % (2**32)
+                timestamp = (timestamp + rate // 50) % (2**32)
                 next_tick += 0.02
                 delay = next_tick - time.time()
                 if delay > 0:
@@ -622,14 +732,15 @@ class SipClient:
 
         if play_wav:
             with wave.open(play_wav, "rb") as wav:
-                assert wav.getframerate() == 8000 and wav.getnchannels() == 1 \
-                    and wav.getsampwidth() == 2, "WAV must be 8kHz mono 16-bit"
-                send_audio(wav.readframes(wav.getnframes()))
+                assert wav.getnchannels() == 1 and wav.getsampwidth() == 2
+                send_audio(_resample_pcm(
+                    wav.readframes(wav.getnframes()),
+                    wav.getframerate(), rate))
 
         # Keep sending silence so NAT bindings stay open while we listen,
         # until max_seconds or the peer hangs up (BYE).
         self.sock.settimeout(0.5)
-        silence = b"\x00" * 320
+        silence = b"\x00" * (rate * 2 // 50)
         while time.time() - started < max_seconds:
             send_audio(silence)
             try:
@@ -659,7 +770,7 @@ class SipClient:
             with wave.open(record_wav, "wb") as wav:
                 wav.setnchannels(1)
                 wav.setsampwidth(2)
-                wav.setframerate(8000)
+                wav.setframerate(rate)
                 wav.writeframes(bytes(recorded))
         return {"answered": True, "codec": codec,
                 "recorded_bytes": len(recorded),
@@ -710,30 +821,27 @@ class SipClient:
         if invite is None:
             return {"answered": False, "reason": "no inbound call"}
         caller = invite.header("from")
-        print(f"Inbound call from {caller}", file=sys.stderr)
-        remote_ip, remote_port, payloads = parse_sdp(invite.body)
-        codec = "PCMU" if 0 in payloads else "PCMA"
-        payload_type = 0 if codec == "PCMU" else 8
+        print(f"Inbound call caller_hash={_caller_hash(uri_of(caller))}",
+              file=sys.stderr)
+        from opus_media import (build_sdp, choose_codec,
+                                parse_sdp_audio)
+        parsed = parse_sdp_audio(invite.body)
+        choice = choose_codec(parsed)
+        if not parsed or not choice or not parsed["ip"] \
+                or not parsed["port"]:
+            self.respond(invite, 488, "Not Acceptable Here")
+            return {"answered": False, "reason": "no supported codec/media"}
+        remote_ip, remote_port = parsed["ip"], parsed["port"]
+        codec, payload_type = choice
+        rate = 48000 if codec == "opus" else 8000
 
         rtp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         rtp_sock.bind(("", 0))
         rtp_port = rtp_sock.getsockname()[1]
         public = stun_public_address(rtp_sock)
         media_ip, media_port = public if public else (self.local_ip, rtp_port)
-        sdp = "\r\n".join([
-            "v=0",
-            f"o={self.username} {int(time.time())} {int(time.time())} IN IP4 {media_ip}",
-            "s=Corry call",
-            f"c=IN IP4 {media_ip}",
-            "t=0 0",
-            f"m=audio {media_port} RTP/AVP {payload_type} 101",
-            f"a=rtpmap:{payload_type} {codec}/8000",
-            "a=rtpmap:101 telephone-event/8000",
-            "a=fmtp:101 0-16",
-            "a=ptime:20",
-            "a=sendrecv",
-            "",
-        ])
+        sdp = build_sdp(self.username, media_ip, media_port,
+                        chosen=choice)
         to_tag = uuid.uuid4().hex[:12]
         self.respond(invite, 180, "Ringing", to_tag=to_tag)
         ok_text = self.respond(invite, 200, "OK", body=sdp, to_tag=to_tag)
@@ -763,6 +871,11 @@ class SipClient:
         recorded = bytearray()
         stop = threading.Event()
 
+        encoder = decoder = None
+        if codec == "opus":
+            from opus_media import OpusDecoder, OpusEncoder
+            encoder, decoder = OpusEncoder(), OpusDecoder()
+
         def recorder():
             rtp_sock.settimeout(1)
             while not stop.is_set():
@@ -772,10 +885,17 @@ class SipClient:
                     continue
                 except OSError:
                     break
-                if len(data) > 12 and (data[1] & 0x7F) in (0, 8):
-                    pt = data[1] & 0x7F
-                    recorded.extend(g711_to_pcm16(
-                        data[12:], "PCMU" if pt == 0 else "PCMA"))
+                from opus_media import parse_rtp
+                pkt = parse_rtp(data)
+                if pkt is None or pkt["pt"] != payload_type:
+                    continue
+                if codec == "opus":
+                    try:
+                        recorded.extend(decoder.decode(pkt["payload"]))
+                    except Exception:  # noqa: BLE001
+                        continue
+                else:
+                    recorded.extend(g711_to_pcm16(pkt["payload"], codec))
 
         thread = threading.Thread(target=recorder, daemon=True)
         thread.start()
@@ -786,13 +906,14 @@ class SipClient:
 
         def send_audio(pcm):
             nonlocal seq, timestamp
-            frame = 320
+            frame = rate * 2 // 50
             next_tick = time.time()
             for i in range(0, len(pcm), frame):
                 chunk = pcm[i:i + frame]
                 if len(chunk) < frame:
                     chunk += b"\x00" * (frame - len(chunk))
-                payload = pcm16_to_g711(chunk, codec)
+                payload = (encoder.encode(chunk) if codec == "opus"
+                           else pcm16_to_g711(chunk, codec))
                 header = struct.pack(">BBHII", 0x80, payload_type, seq,
                                      timestamp, ssrc)
                 try:
@@ -801,7 +922,7 @@ class SipClient:
                 except OSError:
                     break
                 seq = (seq + 1) % 65536
-                timestamp = (timestamp + 160) % (2**32)
+                timestamp = (timestamp + rate // 50) % (2**32)
                 next_tick += 0.02
                 delay = next_tick - time.time()
                 if delay > 0:
@@ -809,8 +930,10 @@ class SipClient:
 
         if play_wav:
             with wave.open(play_wav, "rb") as wav:
-                send_audio(wav.readframes(wav.getnframes()))
-        silence = b"\x00" * 320
+                send_audio(_resample_pcm(
+                    wav.readframes(wav.getnframes()),
+                    wav.getframerate(), rate))
+        silence = b"\x00" * (rate * 2 // 50)
         while time.time() - started < max_seconds:
             send_audio(silence)
             try:
@@ -835,9 +958,10 @@ class SipClient:
             with wave.open(record_wav, "wb") as wav:
                 wav.setnchannels(1)
                 wav.setsampwidth(2)
-                wav.setframerate(8000)
+                wav.setframerate(rate)
                 wav.writeframes(bytes(recorded))
-        return {"answered": True, "inbound": True, "caller": caller,
+        return {"answered": True, "inbound": True,
+                "caller_hash": _caller_hash(uri_of(caller)),
                 "codec": codec, "recorded_bytes": len(recorded),
                 "duration": round(time.time() - started, 1)}
 
