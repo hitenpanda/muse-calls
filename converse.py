@@ -126,8 +126,8 @@ class Call:
     """
 
     FRAME = 320          # 20ms of 8kHz mono s16
-    SILENCE_END = 0.5    # s of silence that ends an utterance
-    MIN_SPEECH = 0.35    # s of speech for a valid utterance
+    SILENCE_END = 0.4    # s of silence that ends an utterance
+    MIN_SPEECH = 0.25    # s of speech for a valid utterance ("haan")
 
     def __init__(self, client, remote_ip, remote_port, codec):
         import collections
@@ -150,7 +150,8 @@ class Call:
         self._utterances = queue_mod.Queue()  # segmented utterances
         self._out = queue_mod.Queue()         # (pcm, done_event|None)
         self._interrupt = threading.Event()
-        self.vad_speaking = threading.Event()  # VAD mid-utterance
+        self.vad_speaking = threading.Event()  # in utterance, not emitted
+        self.on_utterance = None  # fn(pcm, start, end): segment STT hook
         self._rtp_seq = None
         self._started = False
         # SIP dialog / session-timer state (set via set_dialog)
@@ -454,6 +455,15 @@ class Call:
             except OSError:
                 pass
             self.ended.set()
+        elif method == "INVITE" and self.ended.is_set():
+            # A NEW inbound call racing the old dialog's watcher:
+            # stash it for the listen loop instead of answering it
+            # as a session refresh on the dead dialog.
+            pending = getattr(self.client, "_pending_invites", None)
+            if pending is None:
+                pending = self.client._pending_invites = []
+            pending.append(msg)
+            print("Stashed new INVITE for listen loop", file=sys.stderr)
         elif method in ("INVITE", "UPDATE"):
             # Session refresh (or media renegotiation) from the peer:
             # answer 200 with our current SDP so the dialog survives.
@@ -622,7 +632,7 @@ class Call:
                         and now - last_voice > self.SILENCE_END:
                     self._emit(buffer, speech_at, last_voice)
                     buffer, speech_at, last_voice = bytearray(), None, None
-                self.vad_speaking.clear()
+                    self.vad_speaking.clear()
                 continue
             level = rms(packet)
             threshold = max(350.0, noise_floor * 3)
@@ -638,7 +648,9 @@ class Call:
                 if now - last_voice > self.SILENCE_END:
                     self._emit(buffer, speech_at, last_voice)
                     buffer, speech_at, last_voice = bytearray(), None, None
-                self.vad_speaking.clear()
+                    self.vad_speaking.clear()
+                # else: still in utterance; vad_speaking stays set so
+                # collect_combined can wait for a resumed segment.
             else:
                 noise_floor = 0.95 * noise_floor + 0.05 * level
                 pre_roll.append(packet)
@@ -649,9 +661,19 @@ class Call:
 
     def _emit(self, buffer, speech_at, last_voice):
         if buffer and last_voice - speech_at >= self.MIN_SPEECH:
+            # Trim endpoint silence to 0.15s tail (buffer holds 0.4s
+            # pre-roll + speech + SILENCE_END tail): less STT audio,
+            # less hallucination surface.
+            keep_s = 0.4 + (last_voice - speech_at) + 0.15
+            pcm = bytes(buffer[:int(keep_s * 16000)])
             # (pcm, speech_start, speech_end, emitted_at) for timing logs
             self._utterances.put(
-                (bytes(buffer), speech_at, last_voice, time.time()))
+                (pcm, speech_at, last_voice, time.time()))
+            if self.on_utterance is not None:
+                try:
+                    self.on_utterance(pcm, speech_at, last_voice)
+                except Exception:  # noqa: BLE001 - STT hook must not kill VAD
+                    pass
 
     def _flush_out(self):
         while True:
@@ -682,6 +704,21 @@ class Call:
                     or self.ended.is_set():
                 self._flush_out()
                 return
+
+    def queue_pcm(self, pcm: bytes):
+        """Enqueue PCM for playback without blocking (chunked reply)."""
+        if not self._started:
+            self.start_recorder()
+        for i in range(0, len(pcm), self.FRAME):
+            chunk = pcm[i:i + self.FRAME]
+            if len(chunk) < self.FRAME:
+                chunk += b"\x00" * (self.FRAME - len(chunk))
+            self._out.put((chunk, None))
+
+    def flush_playback(self):
+        """Drop queued-but-unplayed audio (e.g. filler) so a reply
+        starts immediately instead of queueing behind it."""
+        self._flush_out()
 
     def say(self, text: str, hinglish: bool):
         self.send_pcm(speak_pcm(text, hinglish))
