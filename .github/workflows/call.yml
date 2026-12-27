@@ -1,0 +1,122 @@
+name: Corry calls Hiten (24/7 listener)
+
+# Public runner repo: code + greeting/filler audio only. Transcripts,
+# status and replies are committed to the PRIVATE corry-calls repo via
+# PRIVATE_TOKEN (see relay.py private-file routing). Never add steps
+# that upload recordings/transcripts as artifacts here — artifacts on
+# a public repo are not private.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "register-test, listen-relay, call-relay"
+        required: true
+        default: "listen-relay"
+      session:
+        description: "Relay session id (blank = derive unguessable)"
+        required: false
+        default: ""
+      max_seconds:
+        description: "Maximum call length in seconds"
+        required: false
+        default: "1500"
+      wait_seconds:
+        description: "Listen mode: seconds to wait for an inbound call"
+        required: false
+        default: "1500"
+  schedule:
+    # 24/7 inbound listener: a fresh 25-minute window every 25 minutes.
+    # Concurrency queues the next window so coverage is back-to-back.
+    - cron: "*/25 * * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  call:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    concurrency:
+      group: ${{ github.event_name == 'schedule' && 'listener-247' || github.run_id }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve mode and session
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_SESSION: ${{ inputs.session }}
+          INPUT_MAX: ${{ inputs.max_seconds }}
+          INPUT_WAIT: ${{ inputs.wait_seconds }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, time
+          mode = os.environ.get("INPUT_MODE") or "listen-relay"
+          session = os.environ.get("INPUT_SESSION") or ""
+          if not session:
+              # Unguessable session per 25-min window, derived from the
+              # private token. Corry learns it from relay/current-
+              # session.txt in the PRIVATE repo (relay.py announces).
+              window = int(time.time()) // 1500
+              digest = hashlib.sha256(
+                  (os.environ["PRIVATE_TOKEN"] + str(window)).encode()
+              ).hexdigest()[:10]
+              session = f"in-{digest}"
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"MODE={mode}\nSESSION={session}\n")
+              f.write(f"MAX_SECONDS={os.environ.get('INPUT_MAX') or '1500'}\n")
+              f.write(f"WAIT_SECONDS={os.environ.get('INPUT_WAIT') or '1500'}\n")
+          print("mode:", mode)
+          PY
+
+      - name: Write SIP config from secrets
+        env:
+          SIP_USERNAME: ${{ secrets.SIP_USERNAME }}
+          SIP_PASSWORD: ${{ secrets.SIP_PASSWORD }}
+          SIP_TARGET: ${{ secrets.SIP_TARGET }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          cfg = {
+              "username": os.environ["SIP_USERNAME"],
+              "password": os.environ["SIP_PASSWORD"],
+              "domain": "sip.linphone.org",
+              "target": os.environ["SIP_TARGET"],
+              "display_name": "Corry",
+              "transport": "tls",
+          }
+          with open("config.json", "w") as f:
+              json.dump(cfg, f)
+          PY
+          chmod 600 config.json
+
+      - name: Register test
+        if: env.MODE == 'register-test'
+        run: python3 sip_client.py --config config.json register-test
+
+      - name: Cache relay models
+        if: contains(env.MODE, 'relay')
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/huggingface
+            ~/.cache/pip
+          key: corry-relay-v1
+
+      - name: Relay call to Corry
+        if: contains(env.MODE, 'relay')
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PRIVATE_REPO: hitenpanda/corry-calls
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
+          ANNOUNCE_SESSION: ${{ env.MODE == 'listen-relay' && '1' || '0' }}
+        run: |
+          pip install -q faster-whisper numpy
+          set -o pipefail
+          if [ "$MODE" = "call-relay" ]; then SUB=call; else SUB=listen; fi
+          python3 relay.py --config config.json "$SUB" \
+            --session "$SESSION" \
+            --wait-seconds "$WAIT_SECONDS" \
+            --max-seconds "$MAX_SECONDS" | tee result.json
