@@ -10,13 +10,16 @@ so transcripts and reply audio can be pushed instantly:
   corry-relay/<session>/down  agent  -> runner reply JSON (WAV base64)
 
 Topics derive from the session id: use a hard-to-guess session id
-(e.g. out-x7k2p9); anyone who knows the topic can read/publish on it.
-No secrets ever go over this channel. GitHub files remain the fallback.
+(e.g. out-x7k2p9). The broker is public and unauthenticated, so every
+payload is end-to-end encrypted + HMAC-authenticated (mqtt_crypto.py,
+audit A1); a wildcard subscriber sees only ciphertext. GitHub files
+(private repo) remain the fallback.
 
-Transcripts/replies are published QoS1 + retained: a watcher/runner
-that subscribes late (or reconnects) instantly gets the latest turn,
-and turn numbers in the payload let receivers ignore stale retained
-messages. Clear retained state at call end with clear_retained().
+Transcripts/replies are published QoS1, NOT retained: retained
+messages do not reach late subscribers on this broker (proven
+2026-12-27, SPEED.md) and retaining plaintext/ciphertext on a public
+broker only widens exposure. Persistent-session QoS1 queueing
+(clean_session=False + stable client id) is the real gap cover.
 
 Implements just enough WebSocket (RFC 6455 client) + MQTT 3.1.1
 (CONNECT/SUBSCRIBE/PUBLISH QoS0/1/PING) for pub/sub of JSON payloads.
@@ -93,6 +96,8 @@ class MqttRelay:
         self._closed = False
         self._packet_id = 0
         self._ack_waiters = {}  # packet_id -> Event
+        self._id_lock = threading.Lock()  # packet ids + ack waiters
+        self._callback_arity = {}
 
     # -- transport -------------------------------------------------------
     def _open_socket(self):
@@ -182,6 +187,8 @@ class MqttRelay:
                 length = struct.unpack(">H", self._ws_recv_exact(2))[0]
             elif length == 127:
                 length = struct.unpack(">Q", self._ws_recv_exact(8))[0]
+            if length > 4_000_000:  # cap: reply WAVs are ~100KB
+                raise OSError(f"WS frame too large: {length}")
             if second & 0x80:  # masked (servers shouldn't, but handle)
                 mask = self._ws_recv_exact(4)
                 data = bytes(b ^ mask[i % 4] for i, b in
@@ -207,6 +214,18 @@ class MqttRelay:
                 return self._connect_once()
             except (OSError, ssl.SSLError) as exc:
                 last = exc
+                # Reset per attempt: a half-open socket / stale
+                # buffers from a failed attempt must not poison
+                # the retry (audit B11).
+                try:
+                    if self.sock is not None:
+                        self.sock.close()
+                except OSError:
+                    pass
+                self.sock = None
+                self._ws_buffer = b""
+                self._mqtt_buffer = b""
+                self.connected.clear()
                 time.sleep(1)
         raise last
 
@@ -247,17 +266,23 @@ class MqttRelay:
         while buffer:
             if len(buffer) < 2:
                 break
-            # remaining-length varint
+            # remaining-length varint: spec max 4 bytes, cap payload
+            # at 4MB; malformed/huge claims drop the buffer instead
+            # of buffering unboundedly awaiting bytes (audit B11).
             multiplier, value, idx = 1, 0, 1
             while True:
                 if idx >= len(buffer):
                     return packets, buffer
+                if idx > 4:
+                    return packets, b""
                 digit = buffer[idx]
                 idx += 1
                 value += (digit & 0x7F) * multiplier
                 multiplier *= 128
                 if not digit & 0x80:
                     break
+            if value > 4_000_000:
+                return packets, b""
             if len(buffer) < idx + value:
                 break
             packets.append((buffer[0], buffer[idx:idx + value]))
@@ -265,8 +290,9 @@ class MqttRelay:
         return packets, buffer
 
     def _next_packet_id(self):
-        self._packet_id = (self._packet_id % 65535) + 1
-        return self._packet_id
+        with self._id_lock:
+            self._packet_id = (self._packet_id % 65535) + 1
+            return self._packet_id
 
     def _read_loop(self):
         try:
@@ -281,9 +307,13 @@ class MqttRelay:
                         qos = (header >> 1) & 0x03
                         retained = bool(header & 0x01)
                         tlen = struct.unpack(">H", body[:2])[0]
+                        if 2 + tlen > len(body) or tlen > 512:
+                            raise ValueError("malformed PUBLISH topic length")
                         name = body[2:2 + tlen].decode("utf-8", "replace")
                         offset = 2 + tlen
                         if qos > 0:  # packet identifier follows topic
+                            if offset + 2 > len(body):
+                                raise ValueError("truncated PUBLISH packet id")
                             pid = struct.unpack(
                                 ">H", body[offset:offset + 2])[0]
                             offset += 2
@@ -294,8 +324,12 @@ class MqttRelay:
                         callback = self._callbacks.get(name)
                         if callback:
                             try:
-                                if len(inspect.signature(
-                                        callback).parameters) >= 2:
+                                arity = self._callback_arity.get(name)
+                                if arity is None:
+                                    arity = len(inspect.signature(
+                                        callback).parameters)
+                                    self._callback_arity[name] = arity
+                                if arity >= 2:
                                     callback(payload, retained)
                                 else:
                                     callback(payload)
@@ -308,9 +342,12 @@ class MqttRelay:
                         if waiter:
                             waiter.set()
                     # SUBACK (9) / PINGRESP (13): nothing to do.
-        except (OSError, ssl.SSLError) as exc:
+        except Exception as exc:  # noqa: BLE001 - log + clear connected
             if not self._closed:
-                print(f"MQTT read loop ended: {exc}", file=sys.stderr)
+                print(f"MQTT read loop ended: {type(exc).__name__}: {exc}",
+                      file=sys.stderr)
+            if not isinstance(exc, (OSError, ssl.SSLError)):
+                raise
         finally:
             self.connected.clear()
             for waiter in self._ack_waiters.values():
@@ -347,12 +384,14 @@ class MqttRelay:
             body += struct.pack(">H", pid)
             if wait_ack:
                 waiter = threading.Event()
-                self._ack_waiters[pid] = waiter
+                with self._id_lock:
+                    self._ack_waiters[pid] = waiter
         body += payload
         self._ws_send(_mqtt_packet(header, body))
         if waiter is not None:
             acked = waiter.wait(ack_timeout)
-            self._ack_waiters.pop(pid, None)
+            with self._id_lock:
+                self._ack_waiters.pop(pid, None)
             return acked
         return True
 
