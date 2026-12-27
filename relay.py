@@ -604,8 +604,27 @@ class StatusWriter:
     def __init__(self, put_file_fn=put_file):
         self._put = put_file_fn
         self._lock = threading.Lock()
-        self._threads = []
         self._terminal_done = set()
+        # Single serialized worker: parallel PUT threads can land
+        # out of order and resurrect "calling" over terminal "busy"
+        # (caught in simulation, 2026-12-28).
+        import queue as queue_mod
+        self._queue = queue_mod.Queue()
+        self._worker = threading.Thread(target=self._work, daemon=True)
+        self._worker.start()
+
+    def _work(self):
+        while True:
+            item = self._queue.get()
+            if item is None:
+                self._queue.task_done()
+                return
+            path, content, message = item
+            try:
+                self._put(path, content, message)
+            except Exception:  # noqa: BLE001 - status is best-effort
+                pass
+            self._queue.task_done()
 
     def set(self, session, status, bus=None):
         with self._lock:
@@ -613,19 +632,18 @@ class StatusWriter:
                 return
             if status in TERMINAL_STATUSES:
                 self._terminal_done.add(session)
-            thread = threading.Thread(
-                target=self._put,
-                args=(f"relay/{session}/status.txt", status.encode(),
-                      f"relay {status}"), daemon=True)
-            self._threads.append(thread)
-            thread.start()
+            self._queue.put((f"relay/{session}/status.txt",
+                             status.encode(), f"relay {status}"))
         if bus is not None:
             bus.publish_status(status)
 
     def flush(self, timeout=15):
-        deadline = time.time() + timeout
-        for thread in list(self._threads):
-            thread.join(timeout=max(0, deadline - time.time()))
+        done = threading.Event()
+        def _join():
+            self._queue.join()
+            done.set()
+        threading.Thread(target=_join, daemon=True).start()
+        done.wait(timeout=timeout)
 
 
 TERMINAL_STATUSES = {"ended", "busy", "declined", "failed", "no-answer"}
