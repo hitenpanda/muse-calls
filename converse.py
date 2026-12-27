@@ -156,6 +156,7 @@ class Call:
         self._started = False
         # SIP dialog / session-timer state (set via set_dialog)
         self.dialog_uri = None       # remote target (Contact URI)
+        self.dialog_call_id = None   # dialog Call-ID (peer's if inbound)
         self.dialog_to_uri = None    # remote party URI (To header)
         self.dialog_to_tag = None    # remote tag
         self.dialog_from_uri = None  # our URI (From header)
@@ -225,7 +226,7 @@ class Call:
     def set_dialog(self, remote_uri, to_tag, local_sdp,
                    session_expires=None, refresher=None, we_are_uac=True,
                    remote_contact=None, route_set=None, local_uri=None,
-                   local_tag=None, remote_tag=None):
+                   local_tag=None, remote_tag=None, call_id=None):
         """Record dialog state so _sip_watcher can keep the session alive
         and route in-dialog requests correctly (RFC 3261 12).
 
@@ -241,6 +242,10 @@ class Call:
         Session-Expires header ('uac'/'uas' relative to the INVITE).
         """
         self.dialog_uri = remote_contact or remote_uri
+        # Inbound dialogs carry the PEER's Call-ID. Using our own
+        # REGISTER Call-ID made every inbound refresh a 481
+        # (2026-12-27 listener log) and risks session-timer drops.
+        self.dialog_call_id = call_id
         self.dialog_to_uri = remote_uri
         self.dialog_to_tag = remote_tag if remote_tag is not None else to_tag
         self.dialog_from_uri = local_uri or self.client.aor
@@ -265,6 +270,9 @@ class Call:
         dialog identities/tags. ACK with an explicit CSeq must not
         advance the dialog CSeq sequence."""
         saved_cseq = self.client.cseq
+        saved_call_id = self.client.call_id
+        if self.dialog_call_id:
+            self.client.call_id = self.dialog_call_id
         try:
             sent_cseq = self.client.request(
                 method, self.dialog_uri, headers, body=body, auth=auth,
@@ -274,6 +282,7 @@ class Call:
                 from_uri=self.dialog_from_uri,
                 from_tag=self.dialog_from_tag)
         finally:
+            self.client.call_id = saved_call_id
             if method == "ACK" and cseq is not None:
                 self.client.cseq = saved_cseq
         print(f"SIP -> {method} host={uri_host(self.dialog_uri)} "
@@ -882,7 +891,8 @@ def main():
                         route_set=record_route_set(invite),
                         local_uri=uri_of(invite.header("to")) or client.aor,
                         local_tag=to_tag,
-                        remote_tag=client._tag_of(invite.header("from")))
+                        remote_tag=client._tag_of(invite.header("from")),
+                        call_id=invite.header("call-id"))
         client.respond(invite, 180, "Ringing", to_tag=to_tag)
         ok_text = client.respond(
             invite, 200, "OK", body=sdp, to_tag=to_tag,
