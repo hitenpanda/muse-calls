@@ -29,13 +29,16 @@ import json
 import random
 import sys
 
+# Spoken script is TTS input: the name is spelled "Hittin" so it
+# synthesises as "hit-in" (PRONUNCIATION.md). WhatsApp text below
+# keeps the normal spelling "Hiten" — never send phonetic to a human.
 GREETINGS = [
-    "Good morning Hiten! Main Corry. Chai ho gayi? Aaj ka din shuru karte hain.",
-    "Subah bakhair Hiten, Corry yahan hai. Kal ka din gaya, aaj fresh start hai.",
-    "Morning Hiten! Corry bol rahi hoon. Aaj ke liye ready ho?",
-    "Hello Hiten, good morning. Main Corry, tumhari subah ki briefing lekar aayi hoon.",
-    "Uth gaye Hiten? Corry here. Aaj kuch bada karte hain.",
-    "Good morning, Hiten. Corry speaking — pehle briefing, phir action.",
+    "Good morning Hittin! Main Corry. Chai ho gayi? Aaj ka din shuru karte hain.",
+    "Subah bakhair Hittin, Corry yahan hai. Kal ka din gaya, aaj fresh start hai.",
+    "Morning Hittin! Corry bol rahi hoon. Aaj ke liye ready ho?",
+    "Hello Hittin, good morning. Main Corry, tumhari subah ki briefing lekar aayi hoon.",
+    "Uth gaye Hittin? Corry here. Aaj kuch bada karte hain.",
+    "Good morning, Hittin. Corry speaking — pehle briefing, phir action.",
 ]
 
 GROUP_INTROS = {
@@ -46,7 +49,7 @@ GROUP_INTROS = {
 }
 DEFAULT_INTRO = "Ek update hai"
 
-QUESTION = "Toh batao Hiten, aaj sabse pehle kya karein?"
+QUESTION = "Toh batao Hittin, aaj sabse pehle kya karein?"
 
 
 def spoken_script(data):
@@ -60,15 +63,17 @@ def spoken_script(data):
         lines.append("Aaj inbox bilkul shaant hai — university, travel, courses, "
                      "orders, kuch urgent nahi. Din tumhara hai.")
     else:
-        # Group preserving order, cap at 5 spoken items to stay under ~45s.
+        # Group preserving order, cap at 4 spoken items: greeting +
+        # items + usage + reel + closing question must stay < ~45s
+        # total (the call auto-plays a greeting before this script).
         groups = {}
-        for it in items[:5]:
+        for it in items[:4]:
             groups.setdefault(it.get("group", ""), []).append(it["text"].rstrip("."))
         for group, texts in groups.items():
             intro = GROUP_INTROS.get(group, DEFAULT_INTRO)
             lines.append(f"{intro}: " + "; ".join(texts) + ".")
-        if len(items) > 5:
-            lines.append(f"Aur {len(items) - 5} chhoti updates WhatsApp par bhej di hain.")
+        if len(items) > 4:
+            lines.append(f"Aur {len(items) - 4} chhoti updates WhatsApp par bhej di hain.")
 
     used = data.get("usage_percent_used")
     if used is not None:
