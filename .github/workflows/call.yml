@@ -25,7 +25,11 @@ on:
         required: true
         default: "listen-relay"
       session:
-        description: "Relay session id (blank = derive unguessable)"
+        description: "Relay session id (blank = random per run)"
+        required: false
+        default: ""
+      greeting_url:
+        description: "Custom greeting WAV: private-repo path relay/<session>/greeting.wav or https URL (briefing/sheet trigger calls)"
         required: false
         default: ""
       max_seconds:
@@ -280,6 +284,7 @@ jobs:
           PRIVATE_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_SESSION: ${{ inputs.session }}
+          INPUT_GREETING_URL: ${{ inputs.greeting_url }}
           INPUT_MAX: ${{ inputs.max_seconds }}
           INPUT_WAIT: ${{ inputs.wait_seconds }}
           RUN_ID: ${{ github.run_id }}
@@ -289,18 +294,14 @@ jobs:
           mode = os.environ.get("INPUT_MODE") or "listen-relay"
           session = os.environ.get("INPUT_SESSION") or ""
           if not session:
-              # Unguessable session per window, derived from the
-              # private token + run id (run id keeps overlapping
-              # predecessor/successor sessions distinct). Corry
-              # learns it from relay/current-session.txt in the
-              # PRIVATE repo (relay.py announces). Resolved after
-              # the successor sleep, not at dispatch time.
-              window = int(time.time()) // 1500
-              digest = hashlib.sha256(
-                  (os.environ["PRIVATE_TOKEN"] + str(window)
-                   + os.environ["RUN_ID"]).encode()
-              ).hexdigest()[:10]
-              session = f"in-{digest}"
+              # Random session per run (audit A15): never derived
+              # from a time window, so two dispatches can never
+              # share topics/files. Corry learns it from
+              # relay/current-session.txt in the PRIVATE repo
+              # (relay.py announces). Resolved after the successor
+              # sleep, not at dispatch time.
+              import secrets
+              session = "in-" + secrets.token_hex(5)
           max_seconds = int(os.environ.get("INPUT_MAX") or 1500)
           if os.environ.get("CHAIN") == "1" and mode == "listen-relay":
               # A call answered late in the wait must not be cut at
@@ -310,6 +311,7 @@ jobs:
               f.write(f"MODE={mode}\nSESSION={session}\n")
               f.write(f"MAX_SECONDS={max_seconds}\n")
               f.write(f"WAIT_SECONDS={os.environ.get('INPUT_WAIT') or '1500'}\n")
+              f.write(f"GREETING_URL={os.environ.get('INPUT_GREETING_URL') or ''}\n")
           print("mode:", mode)
           PY
 
@@ -348,6 +350,13 @@ jobs:
             ~/.cache/pip
           key: corry-relay-v1
 
+      - name: Ensure libopus
+        if: env.SKIP != '1' && contains(env.MODE, 'relay')
+        run: |
+          ldconfig -p | grep -q libopus.so.0 || \
+            (sudo apt-get update -qq && sudo apt-get install -y -qq libopus0)
+          python3 -c "import opus_media; print('opus:', opus_media.OPUS_AVAILABLE, opus_media.OPUS_VERSION)"
+
       - name: Relay call to Corry
         if: env.SKIP != '1' && contains(env.MODE, 'relay')
         env:
@@ -361,5 +370,6 @@ jobs:
           if [ "$MODE" = "call-relay" ]; then SUB=call; else SUB=listen; fi
           python3 relay.py --config config.json "$SUB" \
             --session "$SESSION" \
+            --greeting-url "$GREETING_URL" \
             --wait-seconds "$WAIT_SECONDS" \
             --max-seconds "$MAX_SECONDS" | tee result.json
