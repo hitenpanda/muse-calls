@@ -111,7 +111,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           PRIVATE_REPO: hitenpanda/corry-calls
           PRIVATE_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
-          ANNOUNCE_SESSION: ${{ env.MODE == 'listen-relay' && '1' || '0' }}
+          ANNOUNCE_SESSION: '1'  # relay.py only announces in listen mode
         run: |
           pip install -q faster-whisper numpy
           set -o pipefail
