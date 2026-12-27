@@ -5,6 +5,17 @@ name: Corry calls Hiten (24/7 listener)
 # PRIVATE_TOKEN (see relay.py private-file routing). Never add steps
 # that upload recordings/transcripts as artifacts here — artifacts on
 # a public repo are not private.
+#
+# 24/7 chain (RELIABILITY.md): a chain listen window dispatches its
+# successor BEFORE it starts listening; the successor sleeps 21 min
+# on its runner, then registers ~2-3 min before this window's wait
+# expires, so coverage overlaps instead of gapping. A heartbeat file
+# in the PRIVATE repo (relay/listener-chain.json) is the dedupe
+# authority: cron and duplicate chains see a live heartbeat and exit.
+# Manual windows default chain=0 and never perpetuate. Kill switch:
+# set heartbeat chain_id to "STOP" in the private repo (or disable
+# this workflow); every chain/cron window then exits without
+# dispatching a successor.
 
 on:
   workflow_dispatch:
@@ -25,53 +36,285 @@ on:
         description: "Listen mode: seconds to wait for an inbound call"
         required: false
         default: "1500"
+      chain:
+        description: "1 = self-perpetuating 24/7 listener window"
+        required: false
+        default: "0"
+      chain_id:
+        description: "Chain identity (blank = adopt/start new chain)"
+        required: false
+        default: ""
+      chain_slot:
+        description: "Concurrency slot a/b (alternates each window)"
+        required: false
+        default: "a"
+      chain_delay_seconds:
+        description: "Sleep before listening (successor overlap)"
+        required: false
+        default: "0"
   schedule:
-    # 24/7 inbound listener: a fresh 25-minute window every 25 minutes.
-    # Concurrency queues the next window so coverage is back-to-back.
+    # Backup only: if the chain is alive the heartbeat gate makes
+    # this exit (or queue in slot a and exit); if the chain died,
+    # this adopts a new chain. See RELIABILITY.md.
     - cron: "*/25 * * * *"
 
 permissions:
   contents: read
+  # Self-dispatch of the successor window. workflow_dispatch is the
+  # documented exception to "GITHUB_TOKEN events don't start runs".
+  actions: write
 
 jobs:
   call:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    # sleep 21m + setup + wait 25m, or a call starting late in the
+    # wait running to max_seconds (2700 chain): worst ~95m.
+    timeout-minutes: 100
     concurrency:
-      group: ${{ github.event_name == 'schedule' && 'listener-247' || github.run_id }}
+      # Successor windows (chain_id set) alternate slots a/b so
+      # predecessor and successor overlap; at most 2 chain windows
+      # run at once and a queued duplicate is replaced by the next
+      # arrival, never cancelling the in-call window. Cron/manual/
+      # adopt windows (chain_id blank) get a unique group so they
+      # can never replace a queued successor in the pending slot —
+      # the heartbeat gate exits them fast if a chain is live.
+      group: ${{ inputs.chain_id != '' && format('listener-{0}', inputs.chain_slot || 'a') || github.run_id }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
 
+      - name: Chain gate (pre-sleep dedupe)
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
+          PRIVATE_REPO: hitenpanda/corry-calls
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_CHAIN: ${{ inputs.chain }}
+          INPUT_CHAIN_ID: ${{ inputs.chain_id }}
+          INPUT_CHAIN_SLOT: ${{ inputs.chain_slot }}
+          INPUT_CHAIN_DELAY: ${{ inputs.chain_delay_seconds }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, time, urllib.request, urllib.error
+
+          def heartbeat():
+              req = urllib.request.Request(
+                  "https://api.github.com/repos/"
+                  f"{os.environ['PRIVATE_REPO']}/contents/"
+                  "relay/listener-chain.json")
+              req.add_header("Authorization",
+                             "Bearer " + os.environ["PRIVATE_TOKEN"])
+              req.add_header("Accept", "application/vnd.github+json")
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      data = json.loads(r.read())
+                  return json.loads(base64.b64decode(data["content"]))
+              except Exception as exc:  # 404 = no chain yet; else log
+                  print(f"heartbeat read: {exc}")
+                  return None
+
+          mode = os.environ.get("INPUT_MODE") or "listen-relay"
+          chain = mode == "listen-relay" and (
+              os.environ["EVENT_NAME"] == "schedule"
+              or os.environ.get("INPUT_CHAIN") == "1")
+          chain_id = os.environ.get("INPUT_CHAIN_ID") or \
+              f"run-{os.environ['RUN_ID']}"
+          slot = os.environ.get("INPUT_CHAIN_SLOT") or "a"
+          if slot not in ("a", "b"):
+              slot = "a"
+          try:
+              delay = max(0, min(1500, int(
+                  os.environ.get("INPUT_CHAIN_DELAY") or 0)))
+          except ValueError:
+              delay = 0
+          skip = "0"
+          if chain:
+              hb = heartbeat()
+              now = time.time()
+              if hb and hb.get("chain_id") == "STOP":
+                  print("chain STOP heartbeat: exiting, no successor")
+                  skip = "1"
+              elif (hb and hb.get("chain_id") != chain_id
+                      and float(hb.get("next_wake") or 0) > now - 300):
+                  # Another chain has a successor due (or just woke):
+                  # this cron/duplicate window must not register or
+                  # dispatch. The live chain collapses to one.
+                  print(f"live chain {hb.get('chain_id')} "
+                        f"next_wake={hb.get('next_wake')}: exiting")
+                  skip = "1"
+              else:
+                  print(f"chain window id={chain_id} slot={slot} "
+                        f"delay={delay}s heartbeat={hb}")
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"CHAIN={'1' if chain else '0'}\n")
+              f.write(f"CHAIN_ID={chain_id}\nCHAIN_SLOT={slot}\n")
+              f.write(f"CHAIN_DELAY={delay}\nSKIP={skip}\n")
+          PY
+
+      - name: Successor sleep (overlap handoff)
+        if: env.CHAIN == '1' && env.SKIP != '1' && env.CHAIN_DELAY != '0'
+        run: |
+          echo "sleeping ${CHAIN_DELAY}s before registering; predecessor still listening"
+          sleep "$CHAIN_DELAY"
+          echo "woke $(date -u +%FT%TZ)"
+
+      - name: Dispatch successor window
+        if: env.CHAIN == '1' && env.SKIP != '1'
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
+          PRIVATE_REPO: hitenpanda/corry-calls
+          GH_TOKEN: ${{ github.token }}
+          THIS_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, time, urllib.request, urllib.error
+
+          PRIV = os.environ["PRIVATE_REPO"]
+          PTOK = os.environ["PRIVATE_TOKEN"]
+          HB_PATH = "relay/listener-chain.json"
+          DELAY = 1260  # successor wakes 21m from now, registers
+                        # ~2-3m before this window's wait expires
+
+          def api(method, repo, path, token, body=None):
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}{path}",
+                  data=json.dumps(body).encode() if body else None,
+                  method=method)
+              req.add_header("Authorization", "Bearer " + token)
+              req.add_header("Accept", "application/vnd.github+json")
+              req.add_header("X-GitHub-Api-Version", "2022-11-28")
+              if body:
+                  req.add_header("Content-Type", "application/json")
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      raw = r.read()
+                      return r.status, json.loads(raw) if raw else {}
+              except urllib.error.HTTPError as e:
+                  raw = e.read()
+                  try:
+                      return e.code, json.loads(raw or b"{}")
+                  except Exception:
+                      return e.code, {"raw": raw[:200].decode("utf-8", "replace")}
+
+          def read_hb():
+              status, data = api("GET", PRIV, f"/contents/{HB_PATH}", PTOK)
+              if status != 200:
+                  return None
+              try:
+                  return json.loads(base64.b64decode(data["content"]))
+              except Exception:
+                  return None
+
+          def write_hb(next_wake):
+              payload = {"chain_id": os.environ["CHAIN_ID"],
+                         "slot": os.environ["CHAIN_SLOT"],
+                         "run_id": os.environ["RUN_ID"],
+                         "dispatched_at": int(time.time()),
+                         "next_wake": int(next_wake)}
+              for _ in range(3):
+                  status, data = api("GET", PRIV,
+                                     f"/contents/{HB_PATH}", PTOK)
+                  body = {"message": "listener chain heartbeat",
+                          "content": base64.b64encode(
+                              json.dumps(payload).encode()).decode(),
+                          "branch": "main"}
+                  if status == 200 and data.get("sha"):
+                      body["sha"] = data["sha"]
+                  status, data = api("PUT", PRIV,
+                                     f"/contents/{HB_PATH}", PTOK, body)
+                  if status in (200, 201):
+                      return True
+                  print(f"heartbeat write -> {status} {data.get('message')}")
+                  time.sleep(2)
+              return False
+
+          # Post-sleep re-check: a duplicate chain that slept while
+          # another chain took over dies here instead of registering.
+          hb = read_hb()
+          now = time.time()
+          if hb and hb.get("chain_id") == "STOP":
+              print("chain STOP heartbeat: not dispatching successor")
+              with open(os.environ["GITHUB_ENV"], "a") as f:
+                  f.write("SKIP=1\n")
+              raise SystemExit(0)
+          if (hb and hb.get("chain_id") != os.environ["CHAIN_ID"]
+                  and float(hb.get("next_wake") or 0) > now - 300):
+              print(f"another live chain {hb.get('chain_id')}: "
+                    "duplicate window exiting")
+              with open(os.environ["GITHUB_ENV"], "a") as f:
+                  f.write("SKIP=1\n")
+              raise SystemExit(0)
+
+          next_slot = "b" if os.environ["CHAIN_SLOT"] == "a" else "a"
+          # Heartbeat first so cron/duplicates see the successor is
+          # due; reset it if the dispatch ultimately fails so the
+          # cron backup adopts a fresh chain instead of waiting.
+          write_hb(now + DELAY)
+          inputs = {"mode": "listen-relay", "session": "",
+                    "max_seconds": "2700", "wait_seconds": "1500",
+                    "chain": "1", "chain_id": os.environ["CHAIN_ID"],
+                    "chain_slot": next_slot,
+                    "chain_delay_seconds": str(DELAY)}
+          for attempt in range(3):
+              status, data = api(
+                  "POST", os.environ["THIS_REPO"],
+                  "/actions/workflows/call.yml/dispatches",
+                  os.environ["GH_TOKEN"],
+                  {"ref": "main", "inputs": inputs})
+              print(f"successor dispatch attempt {attempt + 1} -> "
+                    f"{status} {data.get('message') or ''}")
+              if status == 204:
+                  break
+              time.sleep(5 * (attempt + 1))
+          else:
+              print("::error::successor dispatch failed; cron backup "
+                    "must adopt. This window still listens.")
+              write_hb(0)
+          PY
+
       - name: Resolve mode and session
+        if: env.SKIP != '1'
         env:
           PRIVATE_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_SESSION: ${{ inputs.session }}
           INPUT_MAX: ${{ inputs.max_seconds }}
           INPUT_WAIT: ${{ inputs.wait_seconds }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           python3 - <<'PY'
           import hashlib, os, time
           mode = os.environ.get("INPUT_MODE") or "listen-relay"
           session = os.environ.get("INPUT_SESSION") or ""
           if not session:
-              # Unguessable session per 25-min window, derived from the
-              # private token. Corry learns it from relay/current-
-              # session.txt in the PRIVATE repo (relay.py announces).
+              # Unguessable session per window, derived from the
+              # private token + run id (run id keeps overlapping
+              # predecessor/successor sessions distinct). Corry
+              # learns it from relay/current-session.txt in the
+              # PRIVATE repo (relay.py announces). Resolved after
+              # the successor sleep, not at dispatch time.
               window = int(time.time()) // 1500
               digest = hashlib.sha256(
-                  (os.environ["PRIVATE_TOKEN"] + str(window)).encode()
+                  (os.environ["PRIVATE_TOKEN"] + str(window)
+                   + os.environ["RUN_ID"]).encode()
               ).hexdigest()[:10]
               session = f"in-{digest}"
+          max_seconds = int(os.environ.get("INPUT_MAX") or 1500)
+          if os.environ.get("CHAIN") == "1" and mode == "listen-relay":
+              # A call answered late in the wait must not be cut at
+              # 25m; the successor window covers new calls meanwhile.
+              max_seconds = max(max_seconds, 2700)
           with open(os.environ["GITHUB_ENV"], "a") as f:
               f.write(f"MODE={mode}\nSESSION={session}\n")
-              f.write(f"MAX_SECONDS={os.environ.get('INPUT_MAX') or '1500'}\n")
+              f.write(f"MAX_SECONDS={max_seconds}\n")
               f.write(f"WAIT_SECONDS={os.environ.get('INPUT_WAIT') or '1500'}\n")
           print("mode:", mode)
           PY
 
       - name: Write SIP config from secrets
+        if: env.SKIP != '1'
         env:
           SIP_USERNAME: ${{ secrets.SIP_USERNAME }}
           SIP_PASSWORD: ${{ secrets.SIP_PASSWORD }}
@@ -93,11 +336,11 @@ jobs:
           chmod 600 config.json
 
       - name: Register test
-        if: env.MODE == 'register-test'
+        if: env.SKIP != '1' && env.MODE == 'register-test'
         run: python3 sip_client.py --config config.json register-test
 
       - name: Cache relay models
-        if: contains(env.MODE, 'relay')
+        if: env.SKIP != '1' && contains(env.MODE, 'relay')
         uses: actions/cache@v4
         with:
           path: |
@@ -106,7 +349,7 @@ jobs:
           key: corry-relay-v1
 
       - name: Relay call to Corry
-        if: contains(env.MODE, 'relay')
+        if: env.SKIP != '1' && contains(env.MODE, 'relay')
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PRIVATE_REPO: hitenpanda/corry-calls
