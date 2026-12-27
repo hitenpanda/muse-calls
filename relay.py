@@ -902,7 +902,8 @@ def main():
                         route_set=record_route_set(invite),
                         local_uri=uri_of(invite.header("to")) or client.aor,
                         local_tag=to_tag,
-                        remote_tag=client._tag_of(invite.header("from")))
+                        remote_tag=client._tag_of(invite.header("from")),
+                        call_id=invite.header("call-id"))
         client.respond(invite, 180, "Ringing", to_tag=to_tag)
         ok_text = client.respond(
             invite, 200, "OK", body=sdp, to_tag=to_tag,
