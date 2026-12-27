@@ -1,23 +1,26 @@
 #!/usr/bin/env python3
 """Chunked streaming reply sender + receiver for the relay call.
 
-Agent side: run /opt/hatch/bin/tts --stream --format wav, downsample
-24kHz s16 mono PCM to 8kHz as bytes arrive, and publish audio chunks
-over MQTT topic corry-relay/<session>/down-chunk so the runner can
-start playing ~1s after the agent starts speaking synthesis instead
-of waiting for the full TTS + ffmpeg + full-WAV upload.
+Agent side: run /opt/hatch/bin/tts --stream --format wav and publish
+the native 24kHz s16 mono PCM in chunks over MQTT topic
+corry-relay/<session>/down-chunk so the runner can start playing ~1s
+after the agent starts speaking synthesis instead of waiting for the
+full TTS + ffmpeg + full-WAV upload. Chunks stay at 24kHz: the runner
+resamples to 48kHz on opus calls (keeping the clarity G.711 throws
+away) or 8kHz on G.711 calls. Payloads are encrypted+HMACed
+(mqtt_crypto.py) when the key is available.
 
 Chunk protocol (JSON per message, QoS1, NOT retained — retained
 delivery to late subscribers does not work on broker.emqx.io, proven
 2026-12-27; the retained full WAV on .../down + GitHub file remain
 the fallback, runner dedupes by turn):
-  {"turn": n, "seq": i, "final": bool, "rate": 8000,
-   "pcm_b64": "...", "sent_ts": epoch}
+  {"turn": n, "seq": i, "final": bool, "rate": 24000,
+   "pcm_b64": "...", "sent_ts": epoch, "end_call": bool?}
 First chunk is published as soon as FIRST_CHUNK_S of audio exists
-(default 0.25s); later chunks every CHUNK_S (0.5s = 8000 raw bytes,
-~10.7KB base64). seq starts at 0. The final chunk may be short and
-carries final=true; if the stream ends exactly on a chunk boundary a
-zero-length final chunk is sent.
+(default 0.25s = 12000 raw bytes); later chunks every CHUNK_S
+(0.5s = 24000 raw bytes, ~32KB base64). seq starts at 0. The final
+chunk may be short and carries final=true; if the stream ends
+exactly on a chunk boundary a zero-length final chunk is sent.
 
 Runner side: ChunkReceiver (below) is the standalone reassembly
 logic to wire into relay.py — feed() each down-chunk payload, it
@@ -51,7 +54,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 TTS = "/opt/hatch/bin/tts"
 FIRST_CHUNK_S = 0.25
 CHUNK_S = 0.5
-RATE_OUT = 8000
+RATE_OUT = 24000  # native TTS rate; runner resamples per codec
 BYTES_PER_S_OUT = RATE_OUT * 2  # s16 mono
 
 
@@ -128,29 +131,34 @@ class StreamReplySender:
     in tests). Returns (pcm8k_bytes, stats dict)."""
 
     def __init__(self, session, turn, publish_fn,
-                 first_chunk_s=FIRST_CHUNK_S, chunk_s=CHUNK_S):
+                 first_chunk_s=FIRST_CHUNK_S, chunk_s=CHUNK_S,
+                 end_call=False):
         self.session = session
         self.turn = turn
         self.publish_fn = publish_fn
+        self.end_call = end_call
         self.first_chunk_bytes = int(first_chunk_s * BYTES_PER_S_OUT)
         self.chunk_bytes = int(chunk_s * BYTES_PER_S_OUT)
 
     def run(self, pcm24_iter):
         started = time.monotonic()
         parser = WavStreamParser()
-        carry = b""          # <6 leftover PCM24 bytes
-        pending = bytearray()  # PCM8 not yet published
-        full = bytearray()     # whole reply PCM8 (for WAV fallback)
+        carry = b""          # <2 leftover PCM24 bytes
+        pending = bytearray()  # PCM24 not yet published
+        full = bytearray()     # whole reply PCM24 (for WAV fallback)
         seq = 0
         first_chunk_at = None
 
         def publish(block, final):
             nonlocal seq, first_chunk_at
-            self.publish_fn(chunk_topic(self.session), {
+            payload = {
                 "turn": self.turn, "seq": seq, "final": final,
                 "rate": RATE_OUT,
                 "pcm_b64": base64.b64encode(block).decode(),
-                "sent_ts": time.time()})
+                "sent_ts": time.time()}
+            if self.end_call:
+                payload["end_call"] = True
+            self.publish_fn(chunk_topic(self.session), payload)
             if first_chunk_at is None:
                 first_chunk_at = time.monotonic() - started
             seq += 1
@@ -160,11 +168,10 @@ class StreamReplySender:
             if not pcm24:
                 continue
             pcm24 = carry + pcm24
-            usable = len(pcm24) // 6 * 6
+            usable = len(pcm24) // 2 * 2
             carry = pcm24[usable:]
-            pcm8 = downsample_24k_to_8k(pcm24[:usable])
-            pending.extend(pcm8)
-            full.extend(pcm8)
+            pending.extend(pcm24[:usable])
+            full.extend(pcm24[:usable])
             threshold = (self.first_chunk_bytes if seq == 0
                          else self.chunk_bytes)
             while len(pending) >= threshold:
@@ -174,7 +181,7 @@ class StreamReplySender:
         # final chunk (possibly empty) always sent so runner knows
         # the turn is complete and can ignore the WAV fallback.
         publish(bytes(pending), final=True)
-        stats = {"chunks": seq, "pcm8_bytes": len(full),
+        stats = {"chunks": seq, "pcm_bytes": len(full),
                  "audio_s": round(len(full) / BYTES_PER_S_OUT, 2),
                  "first_chunk_at_s": (round(first_chunk_at, 3)
                                       if first_chunk_at else None),
@@ -200,18 +207,26 @@ def tts_stream_iter(text, language):
             f"{proc.stderr.read().decode()[:300]}")
 
 
-def write_wav8k(path, pcm8):
+def write_wav24k(path, pcm24):
+    """Fallback WAV at native 24kHz; runner converts per codec."""
     with wave.open(str(path), "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
         w.setframerate(RATE_OUT)
-        w.writeframes(pcm8)
+        w.writeframes(pcm24)
+
+
+write_wav8k = write_wav24k  # back-compat alias (rate is in header)
 
 
 def send_streaming_reply(session, turn, text, language="en",
                          wav_out=None, use_github=False,
-                         use_mqtt=True):
-    """Full agent-side send. Returns stats dict."""
+                         use_mqtt=True, end_call=False):
+    """Full agent-side send. Returns stats dict. The name is
+    phoneticised for TTS here (Hittin / हितेन) so no caller can
+    forget; chat text elsewhere keeps "Hiten"."""
+    from goodbye import phoneticize_for_tts
+    text = phoneticize_for_tts(text, language)
     mqtt = None
     mqtt_ready = threading.Event()
     mqtt_error = []
@@ -238,23 +253,28 @@ def send_streaming_reply(session, turn, text, language="en",
             mqtt_ready.wait(timeout=15)
             if mqtt_error:
                 raise mqtt_error[0]
-            mqtt.publish_json(name, payload, retain=False, qos=1)
+            import mqtt_crypto
+            key = mqtt_crypto.load_key_agent()
+            mqtt.publish_json(name, mqtt_crypto.wrap(payload, key=key),
+                              retain=False, qos=1)
     else:
         def publish_fn(name, payload):
             print(f"[no-mqtt] {name} seq={payload['seq']} "
                   f"final={payload['final']} "
                   f"bytes={len(payload['pcm_b64'])}", file=sys.stderr)
-    sender = StreamReplySender(session, turn, publish_fn)
-    pcm8, stats = sender.run(tts_stream_iter(text, language))
+    sender = StreamReplySender(session, turn, publish_fn,
+                               end_call=end_call)
+    pcm24, stats = sender.run(tts_stream_iter(text, language))
     if wav_out:
-        write_wav8k(wav_out, pcm8)
+        write_wav24k(wav_out, pcm24)
     if use_github and wav_out:
         # Parallel fallback: full WAV via MQTT down + GitHub commit.
         # Runs after streaming (WAV only exists complete now); the
         # runner ignores it if chunks already played for this turn.
         def _fallback():
             from watch_turn import send_reply
-            send_reply(session, turn, wav_out, use_github=True)
+            send_reply(session, turn, wav_out, use_github=True,
+                       end_call=end_call)
         thread = threading.Thread(target=_fallback, daemon=True)
         thread.start()
         # Join: a daemon thread would be killed at process exit and
@@ -295,6 +315,7 @@ class ChunkReceiver:
         self.final_seq = None
         self.played_any = False
         self.complete = False
+        self.rate = RATE_OUT     # PCM rate of current turn's chunks
 
     def expect_turn(self, turn):
         if self.turn != turn:
@@ -307,17 +328,26 @@ class ChunkReceiver:
 
     def feed(self, payload):
         turn = payload.get("turn")
-        if turn is None:
+        if not isinstance(turn, int) or not 0 <= turn <= 10000:
             return []
         if self.turn is None or turn > self.turn:
             self.expect_turn(turn)
         elif turn < self.turn:
             return []  # stale
         seq = payload.get("seq", 0)
+        if not isinstance(seq, int) or seq < 0 or seq > 10000:
+            return []
         if seq < self.next_seq or seq in self.buffered:
             return []  # duplicate
+        rate = payload.get("rate", RATE_OUT)
+        if rate not in (8000, 16000, 24000, 48000):
+            return []
+        self.rate = rate
         try:
-            pcm = base64.b64decode(payload.get("pcm_b64", ""))
+            if len(payload.get("pcm_b64", "")) > 200_000:
+                return []
+            pcm = base64.b64decode(payload.get("pcm_b64", ""),
+                                   validate=True)
         except Exception:
             return []
         self.buffered[seq] = pcm
@@ -362,11 +392,13 @@ def main():
                              "--wav-out)")
     parser.add_argument("--no-mqtt", action="store_true",
                         help="dry run: print chunks, publish nothing")
+    parser.add_argument("--end-call", action="store_true",
+                        help="hang up after this reply plays")
     args = parser.parse_args()
     stats = send_streaming_reply(
         args.session, args.turn, args.text, language=args.language,
         wav_out=args.wav_out, use_github=args.github,
-        use_mqtt=not args.no_mqtt)
+        use_mqtt=not args.no_mqtt, end_call=args.end_call)
     print(json.dumps(stats))
     return 0
 
