@@ -88,11 +88,17 @@ def put_file(path, content: bytes, message):
             "content": base64.b64encode(content).decode(),
             "branch": "main"}
     status, data = gh("PUT", path, body)
-    if status in (409, 422):
+    # Concurrent commits to the same branch (status + current-session
+    # + transcript threads) can 409 even for a brand-new file; retry
+    # the PUT itself, adding the sha only if the file now exists.
+    for _ in range(3):
+        if status not in (409, 422):
+            break
+        time.sleep(1)
         get_status, get_data = gh("GET", path)
         if get_status == 200 and get_data.get("sha"):
             body["sha"] = get_data["sha"]
-            status, data = gh("PUT", path, body)
+        status, data = gh("PUT", path, body)
     return status, data
 
 
