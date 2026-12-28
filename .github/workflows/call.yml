@@ -341,16 +341,32 @@ jobs:
         if: env.SKIP != '1' && env.MODE == 'register-test'
         run: python3 sip_client.py --config config.json register-test
 
-      - name: Cache relay models
+      # Ring-gap trim (2026-12-28, out-nx4vd9: cache restore
+      # 12.4s of the ~49s dispatch->ringing). Split pip vs model
+      # caches: a call-relay (fallback dial) restores ONLY the
+      # pip cache before INVITE -- STT models download/load in
+      # relay.py's background thread while the phone rings, and
+      # the greeting turn never waits on STT. Listen windows
+      # restore both (no ring urgency; STT must be warm for an
+      # inbound call) and their post-job saves populate both
+      # keys. First run after this change may miss the new keys:
+      # pip/models download in the background, ring unaffected.
+      - name: Cache pip wheels
         if: env.SKIP != '1' && contains(env.MODE, 'relay')
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: corry-pip-v1
+
+      - name: Cache relay models (listen only)
+        if: env.SKIP != '1' && env.MODE == 'listen-relay'
         uses: actions/cache@v4
         with:
           path: |
             ~/.cache/huggingface
-            ~/.cache/pip
             ~/.cache/corry-stt
-          key: corry-relay-v2
-          restore-keys: corry-relay-v1
+          key: corry-models-v1
+          restore-keys: corry-relay-v2
 
       - name: Ensure libopus + libspeexdsp (AEC)
         if: env.SKIP != '1' && contains(env.MODE, 'relay')
@@ -358,8 +374,12 @@ jobs:
           # libspeexdsp1: SpeexDSP AEC, BSD-3-Clause (Xiph), tested
           # 1.2.1.  If install fails, aec.py falls back to the legacy
           # RMS gate (aec_available=0 in TIMING logs).
+          # Ring-gap trim: apt-get update was ~most of this step's
+          # 9.7s (out-nx4vd9). The runner image ships apt lists;
+          # install directly first, update only as fallback.
           (ldconfig -p | grep -q libopus.so.0 && \
            ldconfig -p | grep -q libspeexdsp.so.1) || \
+            sudo apt-get install -y -qq libopus0 libspeexdsp1 || \
             (sudo apt-get update -qq && \
              sudo apt-get install -y -qq libopus0 libspeexdsp1) || true
           python3 -c "import opus_media; print('opus:', opus_media.OPUS_AVAILABLE, opus_media.OPUS_VERSION)"
@@ -374,7 +394,20 @@ jobs:
           ANNOUNCE_SESSION: '1'  # relay.py only announces in listen mode
           STT_BACKEND: ${{ vars.STT_BACKEND || 'whisper' }}
         run: |
-          pip install -q faster-whisper numpy "sherpa-onnx==2.0.4"
+          # Ring-gap trim: pip install was 9.4s before INVITE
+          # (out-nx4vd9) but faster-whisper/numpy/sherpa are only
+          # needed by relay.py's STT thread, never before INVITE
+          # (relay/converse/sip imports are stdlib + optional
+          # ctypes libopus/libspeex). Background it; load_stt()
+          # waits on RELAY_PIP_SENTINEL in its own thread, so
+          # ringing/answering/greeting never wait on pip.
+          # --no-cache-dir is NOT used: the pip cache above makes
+          # this mostly local wheel installs.
+          export RELAY_PIP_SENTINEL="$RUNNER_TEMP/pip-done"
+          rm -f "$RELAY_PIP_SENTINEL"
+          ( pip install -q faster-whisper numpy "sherpa-onnx==2.0.4"; \
+            echo "pip install exit=$?"; \
+            touch "$RELAY_PIP_SENTINEL" ) &
           set -o pipefail
           if [ "$MODE" = "call-relay" ]; then SUB=call; else SUB=listen; fi
           python3 relay.py --config config.json "$SUB" \
