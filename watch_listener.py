@@ -58,6 +58,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from envutil import env_str
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mqtt_relay import (MqttRelay, control_topic, query_control,
@@ -65,10 +66,10 @@ from mqtt_relay import (MqttRelay, control_topic, query_control,
 from watcher_contract import (  # noqa: E402
     TurnCollector, agent_timing, ensure_key_cache_perms)
 
-GITHUB_CALLS = Path(os.environ.get(
+GITHUB_CALLS = Path(env_str(
     "GITHUB_CALLS_HELPER",
-    Path.home() / "workspace/custom-connectors/"
-    "custom.github-actions-calls/bin/github_calls.py"))
+    str(Path.home() / "workspace/custom-connectors/"
+        "custom.github-actions-calls/bin/github_calls.py")))
 # Listener refreshes its announcement every <=60s while idle;
 # older than 120s means stalled/dead (missed 2 heartbeats).
 # In-call resume passes session explicitly and is exempt.
