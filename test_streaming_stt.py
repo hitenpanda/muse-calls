@@ -28,8 +28,8 @@ check("dedupe overlap words",
 check("dedupe no-op", relay._join_segments(["hello", "world"]) == "hello world")
 
 class FakeSip:
-    aor="sip:corry@sip.linphone.org"; from_tag="t"; local_ip="127.0.0.1"
-    domain="sip.linphone.org"; username="corry"; registered_at=None
+    aor="sip:agent@sip.linphone.org"; from_tag="t"; local_ip="127.0.0.1"
+    domain="sip.linphone.org"; username="agent"; registered_at=None
     registered_expires=None; cseq=1; call_id="id"
     def receive(self, timeout=0.2): time.sleep(0.02); return None
 class FakeBus:
@@ -40,7 +40,7 @@ class FakeBus:
 bus = FakeBus(); seg_ends = []
 def mock(pcm):
     time.sleep(1.0); return f"seg{len(pcm)}", "hi"
-stt = relay.SegmentStt(mock, lambda: (bus, "hiten", ""))
+stt = relay.SegmentStt(mock, lambda: (bus, "owner", ""))
 check("partial throttle off", stt._partial_interval == 0.0)
 call = Call(FakeSip(), "127.0.0.1", 9, "PCMU"); call._started = True
 def on_utt(pcm, a, e): seg_ends.append(e); stt.on_segment(pcm, a, e)
