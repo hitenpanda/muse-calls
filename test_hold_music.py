@@ -262,18 +262,11 @@ def main():
     # 9. Assets exist, correct rates, music RMS/peak/seam sane
     import math
     import struct
-    for lang in ("en", "hi"):
-        for i in (1, 2, 3):
-            for rate in ("8k", "48k"):
-                p = os.path.join(HERE, f"hold-announce-{lang}-{i}-{rate}.wav")
-                assert os.path.exists(p), p
-        for i in (1, 2):
-            for rate in ("8k", "48k"):
-                p = os.path.join(HERE, f"hold-checkin-{lang}-{i}-{rate}.wav")
-                assert os.path.exists(p), p
-    check("announcement + check-in WAVs exist (3+3 announce, 2+2 check-in, 8k+48k)", True)
+    # Hold voice announce/check-in WAVs removed 2026-12-28 (owner rule:
+    # nothing pre-recorded except hold music; calm-wait line is live).
+    # Only hold-music-*-8k.wav ships; 48k calls upsample at runtime.
     for v in (1, 2, 3):
-        for rate, sr in (("8k", 8000), ("48k", 48000)):
+        for rate, sr in (("8k", 8000),):
             p = os.path.join(HERE, f"hold-music-{v}-{rate}.wav")
             with wave.open(p) as w:
                 assert w.getframerate() == sr and w.getnchannels() == 1
