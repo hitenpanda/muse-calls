@@ -110,6 +110,12 @@ GREETING_SUGGESTIONS = [
     "Hey, Corry speaking. Bolo Hiten, kya baat hai?",
 ]
 
+# Language per suggestion (parallel list): Hinglish lines are
+# spoken with Hindi TTS, English lines with English TTS.
+GREETING_LANGS = ["hi","hi","hi","hi","en","hi","en","hi","hi","hi",
+                  "en","hi","hi","hi","hi","en","hi","hi","hi","hi",
+                  "en","hi","hi","hi"]
+
 _INCOMPLETE_ENDINGS = {
     "and", "but", "so", "or", "because", "if", "then", "the", "a",
     "an", "to", "of", "in", "on", "for", "with", "that", "this",
@@ -131,6 +137,35 @@ def sentence_looks_incomplete(text):
     if (text or "").rstrip().endswith("..."):
         return True
     return words[-1] in _INCOMPLETE_ENDINGS
+
+
+def synth_hold_music(variant=1, sample_rate=48000, seconds=12.0):
+    """Generated hold-music loop (PCM16 mono) used when the music
+    WAV assets are absent on the runner -- live 2026-12-28
+    out-ppde76: hold-music-*.wav were never pushed to either repo,
+    preload+load both FileNotFoundError, so NO music played.
+    A soft chord pad (3 rotations) can never be missing. Music is
+    the one pre-recorded/generated thing Hiten allows on long
+    wait; this is generated in code, no voice, no filler."""
+    import math
+    chords = [(220.0, 261.63, 329.63), (196.0, 246.94, 293.66),
+              (174.61, 220.0, 261.63)]
+    freqs = chords[(variant - 1) % 3]
+    n = int(sample_rate * seconds)
+    out = bytearray(n * 2)
+    for i in range(n):
+        t = i / sample_rate
+        # slow chord swell, loop-crossfaded ends
+        env = 0.55 + 0.45 * math.sin(2 * math.pi * t / seconds)
+        edge = min(1.0, i / (sample_rate * 0.4),
+                   (n - i) / (sample_rate * 0.4))
+        v = sum(math.sin(2 * math.pi * f * t) +
+                0.4 * math.sin(2 * math.pi * f * 2 * t)
+                for f in freqs) / (len(freqs) * 1.4)
+        sample = int(max(-1.0, min(1.0, v * env * edge)) * 9000)
+        out[2 * i:2 * i + 2] = sample.to_bytes(2, "little",
+                                               signed=True)
+    return bytes(out)
 
 
 class RotationBag:
@@ -440,17 +475,36 @@ class RelayBus:
             with self._lock:
                 self.reply_flags[turn] = {"end_call": True}
         events = []
+        interim = bool(data.get("interim"))
+        if interim:
+            # Calm-wait line arriving cuts hold music (serve()
+            # rearms it after the line). Done here, not only in
+            # run_call wiring, so it can never be missed.
+            hs = getattr(self, "active_hold_stop", None)
+            if hs is not None and not hs.is_set():
+                hs.set()
+                log_timing("hold_stop", turn=turn,
+                           via="interim_chunk")
         with self._chunk_lock:
             blocks = self.chunks.feed(data)
             rate = self.chunks.rate
             complete = self.chunks.complete
             for block in blocks:
-                first = self.chunk_turn_played != turn
-                self.chunk_turn_played = turn
-                events.append((block, first, rate))
-        for block, first, rate in events:
+                # Interim calm-wait line is NOT the reply: it must
+                # not mark the turn played (that stopped hold music
+                # live 2026-12-28 and it never restarted).
+                first = (self.chunk_turn_played != turn
+                         and not interim)
+                if not interim:
+                    self.chunk_turn_played = turn
+                events.append((block, first, rate, interim))
+        for block, first, rate, interim_flag in events:
             if self.on_chunk_pcm is not None:
-                self.on_chunk_pcm(block, turn, first, rate)
+                try:
+                    self.on_chunk_pcm(block, turn, first, rate,
+                                      interim_flag)
+                except TypeError:
+                    self.on_chunk_pcm(block, turn, first, rate)
         if events or complete:
             log_timing("reply_chunk", turn=turn,
                        seq=data.get("seq"),
@@ -471,6 +525,16 @@ class RelayBus:
             return (bool(matched and self.chunks.played_any),
                     bool(matched and self.chunks.complete),
                     self.chunks.rate)
+
+    def interim_status(self, turn):
+        """(interim_played, interim_done_ts) for turn."""
+        with self._chunk_lock:
+            if self.chunks is None or self.chunks.turn != turn:
+                return False, None
+            return (bool(self.chunks.interim_played),
+                    self.chunks.interim_music_due_ts()
+                    if hasattr(self.chunks, "interim_music_due_ts")
+                    else self.chunks.interim_done_ts)
 
     def chunk_flush_with_holes(self):
         with self._chunk_lock:
@@ -781,7 +845,8 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
           hold_after=HOLD_AFTER_S, request_greeting=False,
           call_direction="inbound", live_signoff=False,
           wait_playback_idle=None, filler_on_stt=True,
-          partial_text_fn=None, greeting_suggestion=""):
+          partial_text_fn=None, greeting_suggestion="",
+          greeting_language="hi"):
     """Turn loop, factored out of main() for simulation testing.
 
     transcribe(pcm_bytes) -> (text, language)
@@ -962,7 +1027,9 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
             "text": ("[CALL_CONNECTED] Greet Hiten LIVE right now, "
                      "unique line, nothing pre-recorded. Suggested: "
                      + greeting_suggestion),
-            "language": "en", "mode": mode,
+            "language": greeting_language, "mode": mode,
+            "suggested_line": greeting_suggestion,
+            "suggested_language": greeting_language,
             "direction": call_direction,
             "caller_uri": caller_uri,
             "publish_ts": time.time(),
@@ -1095,14 +1162,22 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
             bus.active_hold_stop = hold_stop
 
         def start_hold():
+            nonlocal hold_stop
             if hold_started[0] or play_hold is None or mode != "hiten" \
                     or end_after_reply:
                 return
+            if hold_stop.is_set():
+                # Interim line set it before music ever started;
+                # music needs a fresh stop event or it exits
+                # instantly (double-start in sim A).
+                hold_stop = threading.Event()
+                if hasattr(bus, "active_hold_stop"):
+                    bus.active_hold_stop = hold_stop
             hold_started[0] = True
             log_timing("hold_announce", turn=turn,
                        after_s=round(time.time() - wait_started, 2))
             hold_thread[0] = threading.Thread(
-                target=lambda: play_hold(language, hold_stop),
+                target=lambda hs=hold_stop: play_hold(language, hs),
                 daemon=True)
             hold_thread[0].start()
 
@@ -1142,9 +1217,34 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                 stop_hold(flush=True)
                 log_timing("wait_preempted_by_speech", turn=turn)
                 break
+            # Interim calm-wait line done -> music promptly after
+            # it (Hiten's sequence), even before hold_at; and if
+            # music was cut by the interim line arriving, restart
+            # it after the line instead of staying silent (live
+            # out-ppde76: hold_stop via interim chunk, never back).
+            _interim_played, _interim_done = (False, None)
+            if hasattr(bus, "interim_status"):
+                _interim_played, _interim_done = \
+                    bus.interim_status(turn)
+            if hold_started[0] and hold_stop.is_set() \
+                    and _interim_played and not _reply_started \
+                    and not end_after_reply:
+                hold_started[0] = False
+                hold_stop = threading.Event()
+                if hasattr(bus, "active_hold_stop"):
+                    bus.active_hold_stop = hold_stop
+                log_timing("hold_rearm_after_interim", turn=turn)
+            # _interim_done here is music-due ts (line audio
+            # finished + gap) from interim_status().
+            _music_due = (time.time() >= hold_at
+                          and not _interim_played) or (
+                _interim_done is not None
+                and time.time() >= _interim_done)
             if not hold_started[0] and play_hold is not None \
                     and mode == "hiten" and not end_after_reply \
-                    and not _reply_started and time.time() >= hold_at:
+                    and not _reply_started and _music_due \
+                    and not (_interim_played
+                             and _interim_done is None):
                 start_hold()
                 if not hold_deadline_extended[0]:
                     hold_deadline_extended[0] = True
@@ -1868,13 +1968,25 @@ def main():
                       f"{type(exc).__name__}", file=sys.stderr)
                 return "ended"
 
-        def on_chunk_pcm(pcm, turn, first, rate):
+        def on_chunk_pcm(pcm, turn, first, rate, interim=False):
             # Streaming chunks are 24k PCM: resample to 48k on opus
             # calls (clarity), 8k on G.711. On chunk 0, stop any active
             # hold music BEFORE flushing playback once so chunk 0 is
             # never wiped by serve()'s stop_hold(). Track interrupt gen
             # so post-barge-in chunks are dropped atomically.
             from sip_client import _resample_pcm
+            if interim and turn not in chunk_turn_gen:
+                # Calm-wait line: cut queued music so line is clear;
+                # serve() rearms music after the line. Do not mark
+                # reply started.
+                hs = getattr(bus, "active_hold_stop", None)
+                if hs is not None and not hs.is_set():
+                    hs.set()
+                    log_timing("hold_stop", turn=turn,
+                               via="interim_chunk")
+                call.flush_playback()
+                chunk_turn_gen[turn] = call._interrupt_gen
+                log_timing("interim_playback_start", turn=turn)
             if first:
                 hs = getattr(bus, "active_hold_stop", None)
                 if hs is not None and not hs.is_set():
@@ -1919,6 +2031,7 @@ def main():
             _rotation["greeting"] = _g_idx
         persist_rotation_state()
         greeting_suggestion = GREETING_SUGGESTIONS[_g_idx - 1]
+        greeting_language = GREETING_LANGS[_g_idx - 1]
         if mode == "screening":
             play_wav_file(f"screen-greet-en-{greeting_variant + 1}.wav")
         elif custom_greeting:
@@ -1957,8 +2070,14 @@ def main():
                         hold_music_cache[idx] = _scale_pcm16(
                             raw, 0.35, fade_in_samples=fade_samples)
                     except Exception as exc:  # noqa: BLE001
-                        print(f"hold music preload {idx} failed: "
-                              f"{type(exc).__name__}", file=sys.stderr)
+                        # Assets missing on runner (live out-ppde76):
+                        # generated loop so music ALWAYS plays.
+                        print(f"hold music preload {idx} file "
+                              f"missing ({type(exc).__name__}); "
+                              "using generated loop",
+                              file=sys.stderr)
+                        hold_music_cache[idx] = synth_hold_music(
+                            idx, call.sample_rate)
             threading.Thread(target=_preload_hold_music, daemon=True).start()
 
         hold_variant = [random.randint(1, 3)]
@@ -1985,9 +2104,11 @@ def main():
                         fade_in_samples=int(call.sample_rate * 0.4))
                     hold_music_cache[v] = music
                 except Exception as exc:  # noqa: BLE001
-                    print(f"hold music load failed: {type(exc).__name__}",
+                    print(f"hold music file missing "
+                          f"({type(exc).__name__}); generated loop",
                           file=sys.stderr)
-                    return
+                    music = synth_hold_music(v, call.sample_rate)
+                    hold_music_cache[v] = music
             log_timing("hold_music_start", variant=v)
             frame = call.FRAME
             music_frames = 0
@@ -2036,7 +2157,8 @@ def main():
                           wait_playback_idle=call.wait_playback_idle,
                           filler_on_stt=(mode == "screening"),
                           partial_text_fn=segment_stt.latest_partial_text,
-                          greeting_suggestion=greeting_suggestion)
+                          greeting_suggestion=greeting_suggestion,
+                          greeting_language=greeting_language)
         finally:
             # Always BYE on exit (goodbye, screening close, max
             # seconds, error) unless he already hung up (audit A14).
