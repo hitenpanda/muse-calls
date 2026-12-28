@@ -130,12 +130,24 @@ class Watcher:
         self.mqtt = None
         self.client_id = unique_client_id("corry-agent", session)
         self.last_connect_attempt = 0.0
+        self._auto_greeted = False
 
     def feed(self, payload):
         """Offer a payload (MQTT or GitHub fallback) to the contract
         collector; sets found when something may surface now. A
         greeting may sit in its short supersede grace window --
         poll_ready() releases it."""
+        if (not self._auto_greeted and self.turn == 1
+                and payload.get("type") == "greeting"):
+            # Instant live greeting at pickup, no agent wake wait
+            # (out-ppde76: 6-7s). Detached subprocess, live TTS.
+            self._auto_greeted = True
+            try:
+                from watch_turn import auto_greet
+                if auto_greet(self.session, payload):
+                    payload["auto_greeted"] = True
+            except Exception:  # noqa: BLE001 - agent greets instead
+                pass
         if self.collector.feed(payload):
             self.poll_ready()
             return True
@@ -245,6 +257,11 @@ def watch_once(session_arg, turn, timeout, allow_replay=False):
     if session is None:
         return "TIMEOUT", None
     watcher = Watcher(session, turn, allow_replay=allow_replay)
+    try:
+        from watch_turn import ensure_warm_sender
+        ensure_warm_sender()
+    except Exception:  # noqa: BLE001
+        pass
     agent_timing("watcher_start", session, turn,
                  in_call=int(in_call))
     watcher.subscribe()
