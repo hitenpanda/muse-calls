@@ -319,8 +319,8 @@ def send_streaming_reply(session, turn, text, language="en",
             nonlocal mqtt
             connect_started = time.monotonic()
             try:
-                from mqtt_relay import MqttRelay
-                mqtt = MqttRelay(client_id=f"corry-agent-{session}",
+                from mqtt_relay import MqttRelay, unique_client_id
+                mqtt = MqttRelay(client_id=unique_client_id("corry-agent", session),
                                  clean_session=False).connect()
                 mqtt_timing["mqtt_connect_ms"] = round(
                     (time.monotonic() - connect_started) * 1000)
@@ -481,9 +481,9 @@ def run_warm_sender(idle_seconds=1800):
     # Pre-connect at startup so even the first reply is warm;
     # failure here is not fatal (reconnect on first request).
     try:
-        from mqtt_relay import MqttRelay
+        from mqtt_relay import MqttRelay, unique_client_id
         started = time.monotonic()
-        mqtt = MqttRelay(client_id="corry-agent-warm",
+        mqtt = MqttRelay(client_id=unique_client_id("corry-agent-warm"),
                          clean_session=True).connect()
         agent_timing("mqtt_connect", None, None,
                      connect_ms=round(
@@ -515,12 +515,12 @@ def run_warm_sender(idle_seconds=1800):
                 try:
                     req = json.loads(buf.split(b"\n")[0])
                     if mqtt is None or not mqtt.connected.is_set():
-                        from mqtt_relay import MqttRelay
+                        from mqtt_relay import MqttRelay, unique_client_id
                         if mqtt is not None:
                             mqtt.close()
                         started = time.monotonic()
                         mqtt = MqttRelay(
-                            client_id="corry-agent-warm",
+                            client_id=unique_client_id("corry-agent-warm"),
                             clean_session=True).connect()
                         agent_timing(
                             "mqtt_connect", req.get("session"),
