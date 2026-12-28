@@ -81,8 +81,9 @@ REPLY_WAIT_SECONDS = 30
 # 0..3.0s from speech_end: target reply window (no filler, no music).
 # >=3.0s: emit filler_needed ONCE per turn so the agent speaks one
 #   unique live-TTS filler (never prerecorded, never repeated).
-# >=8.0s: fade in hold music (or promptly after an agent-sent
-#   --interim calm-wait line finishes), never over an active line,
+# >=8.0s: fade in hold music ONLY then (never right after an
+#   --interim line: live 2026-12-28 music played on 4-6s replies),
+#   never over an active line,
 #   never on goodbye turns, cut atomically by reply or barge-in.
 FILLER_AFTER_S = env_float("CALL_FILLER_AFTER_S", 3.0)
 HOLD_MUSIC_AFTER_S = env_float("CALL_HOLD_MUSIC_AFTER_S", 8.0)
@@ -1661,15 +1662,15 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
         # - 0..3.0s: silent reply window (zero fillers, zero music).
         # - >=3.0s: emit filler_needed ONCE so the agent speaks one
         #   unique live-TTS filler (--interim); never prerecorded.
-        # - >=8.0s: start hold music automatically if still waiting
-        #   (or earlier right after an agent-sent --interim line
-        #   finishes). Never over an active interim line, never on
+        # - >=8.0s: start hold music ONLY if still waiting that long
+        #   since speech_end. Interim finishing never arms music.
+        #   Never over an active interim line, never on
         #   goodbye turns, never after reply audio started.
         hold_stop = threading.Event()
         hold_thread = [None]
         hold_started = [False]
         hold_deadline_extended = [False]
-        music_armed = [False]  # 8.0s timer or interim done -> allowed
+        music_armed = [False]  # only the >=8.0s timer arms music
         if hasattr(bus, "active_hold_stop"):
             bus.active_hold_stop = hold_stop
 
@@ -1773,12 +1774,9 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
             # agent-sent --interim calm-wait line finishes, or
             # (b) at >=HOLD_MUSIC_AFTER_S (8.0s) if still waiting
             # with no reply and no interim line mid-playback.
-            _interim_music_due = (_interim_done is not None
-                                  and time.time() >= _interim_done)
-            _timer_music_due = (
+            _music_due = (
                 _elapsed_since_speech >= HOLD_MUSIC_AFTER_S
                 and not (_interim_played and _interim_done is None))
-            _music_due = _interim_music_due or _timer_music_due
             if _music_due:
                 music_armed[0] = True
             if not hold_started[0] and play_hold is not None \
@@ -1786,9 +1784,7 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                     and not _reply_started and _music_due \
                     and not (_interim_played
                              and _interim_done is None):
-                start_hold(trigger=("interim_done"
-                                    if _interim_music_due
-                                    else "timer_8s"))
+                start_hold(trigger="timer_8s")
                 if not hold_deadline_extended[0]:
                     hold_deadline_extended[0] = True
                     reply_deadline = min(deadline, max(reply_deadline,
