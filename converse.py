@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Real-time conversational call for Corry.
+"""Real-time conversational call for a Muse agent.
 
-Inbound (listen) or outbound (call) SIP call where Corry converses:
-VAD endpointing -> faster-whisper STT -> small local LLM -> edge-tts voice.
-Language rule: Hiten speaks English -> reply English; Hinglish -> Hinglish.
-Writes conversation.jsonl with every turn for Corry (the agent) afterwards.
+Inbound (listen) or outbound (call) SIP call where the agent converses:
+VAD endpointing -> faster-whisper STT -> small local LLM -> TTS voice.
+Language rule: owner speaks English -> reply English; Hinglish -> Hinglish.
+Writes conversation.jsonl with every turn for the agent afterwards.
+Names come from OWNER_NAME / AGENT_NAME env (generic defaults).
 """
 import argparse
 import asyncio
@@ -39,14 +40,30 @@ except Exception:  # noqa: BLE001 - opus_media missing: G.711 only
     build_sdp = choose_codec = parse_rtp = parse_sdp_audio = None
 
 try:
+    import aec as _aec_mod
     from aec import AEC_AVAILABLE, AEC_ENGINE, AecProcessor, FarEndRing
 except Exception:  # noqa: BLE001 - AEC missing: legacy RMS gate
+    _aec_mod = None
     AEC_AVAILABLE, AEC_ENGINE = False, None
     AecProcessor = FarEndRing = None
 
+
+def aec_status():
+    """Live (available, engine): AEC may lazy-load after import
+    (background pip), so never trust the import-time constants
+    for logging -- that hid aec_available=0's real cause."""
+    if _aec_mod is None:
+        return False, None
+    return _aec_mod.AEC_AVAILABLE, _aec_mod.AEC_ENGINE
+
+OWNER_NAME = os.environ.get("OWNER_NAME", "").strip()
+AGENT_NAME = os.environ.get("AGENT_NAME", "").strip() or "Muse"
+
 SYSTEM = (
-    "You are Corry, Hiten's personal AI assistant, talking to him on a "
-    "phone call. Be warm, sharp and natural, in your own voice as Corry. "
+    f"You are {AGENT_NAME}, "
+    + (f"{OWNER_NAME}'s " if OWNER_NAME else "the owner's ")
+    + "personal AI assistant, talking to them on a "
+    f"phone call. Be warm, sharp and natural, in your own voice as {AGENT_NAME}. "
     "Keep replies short: 1-3 sentences, spoken "
     "style, no lists or markdown. IMPORTANT: never accept a task and jump "
     "straight into it. Exactly like in chat, first ask clarifying "
@@ -88,7 +105,7 @@ def guess_language(text):
 
     STT forces language="en" (Hindi/Devanagari decode is ~10x slower
     and loops — SPEED.md §4), so Hinglish arrives in Roman script;
-    marker words decide whether Corry replies in Hinglish or English.
+    marker words decide whether the agent replies in Hinglish or English.
     Never force language="hi" in STT."""
     words = {w.strip(".,!?").lower() for w in (text or "").split()}
     return "hi" if words & _HINGLISH_MARKERS else "en"
@@ -155,7 +172,7 @@ class Brain:
         hinglish = language in ("hi", "ur")
         style = (
             "Reply in Hinglish: Hindi written in Roman script mixed with "
-            "English, exactly like he speaks. Example: 'Haan Hi-ten, samajh "
+            "English, exactly like they speak. Example: 'Haan, samajh "
             "gayi, main abhi kar deti hoon.'"
             if hinglish else
             "Reply in English only, since he spoke English.")
@@ -200,16 +217,13 @@ class Call:
     """
 
     FRAME = 320          # 20ms of 8kHz mono s16 (instance attr on opus)
-    SILENCE_END = 0.50   # s silence ends utterance (2026-12-28:
-    # 0.4 split sentences mid-thought -> Corry interrupted him;
-    # 0.75 made every reply pause long. Was 0.60; cut to 0.50
-    # for Hiten's hard <=3s speech_end->first-audio target
-    # (15:09 IST, out-gkd8tm/out-k1cylc: endpoint+grace alone
-    # was 1.02-1.07s of the budget). collect_combined's adaptive
-    # grace still stretches to 2.2s on incomplete endings and
-    # resumed speech recombines / stale-aborts the reply, so
-    # mid-sentence protection does not rest on this constant.
-    # Tentative decode (below) overlaps STT with this wait.)
+    SILENCE_END = 0.65   # s silence ends utterance. Whole-thing
+    # listening first (out-soe4s6: 0.50 + 0.10/0.20 grace fragmented
+    # turns on >0.6s pauses; each fragment stale-aborted the drafted
+    # reply, 31/39 turns silent). 0.65 + graces below = ~1.0-1.1s
+    # pause tolerance (complete/unknown), ~2.25s incomplete.
+    # Tentative decode (0.20s, below) overlaps STT with this wait,
+    # so the cost is +0.15s only when STT is already fast.
     TENTATIVE_SILENCE = 0.20  # s silence -> start STT decode
     # tentatively (on_tentative) before the endpoint confirms; if
     # he resumes, the tentative decode is discarded/replaced, if
@@ -281,12 +295,37 @@ class Call:
         self._collections = collections
         # AEC (Part 2B): far-end reference ring fed by _sender tap;
         # processor runs in _vad.  None -> legacy RMS barge-in gate.
-        self._far_ring = FarEndRing() if AEC_AVAILABLE else None
-        self._aec = AecProcessor() if AEC_AVAILABLE else None
-        if self._aec is not None and not self._aec.available:
+        # Lazy-retry: numpy may land via background pip after import
+        # (aec.refresh_aec_availability); _vad keeps retrying.
+        self._far_ring = None
+        self._aec = None
+        self._aec_retry_at = 0.0
+        self._ensure_aec()
+        self.set_codec(codec, self.payload_type)
+
+    def _ensure_aec(self):
+        """Construct AEC if it has become available since import.
+        Returns True when AEC is live for this call."""
+        if self._aec is not None:
+            return True
+        if _aec_mod is None:
+            return False
+        try:
+            if not _aec_mod.refresh_aec_availability():
+                return False
+            proc = AecProcessor()
+            if not proc.available:
+                return False
+            self._far_ring = FarEndRing()
+            self._aec = proc
+            print("TIMING aec_available=1 aec_engine="
+                  f"{_aec_mod.AEC_ENGINE or 'none'} (lazy load)",
+                  file=sys.stderr, flush=True)
+            return True
+        except Exception:  # noqa: BLE001 - never die for AEC
             self._aec = None
             self._far_ring = None
-        self.set_codec(codec, self.payload_type)
+            return False
 
     def set_codec(self, codec, payload_type):
         """Set negotiated codec. Call before start_recorder(), and
@@ -1001,6 +1040,9 @@ class Call:
                 pass
 
         while not self.stop.is_set():
+            if self._aec is None and time.time() >= self._aec_retry_at:
+                self._aec_retry_at = time.time() + 2.0
+                self._ensure_aec()
             try:
                 packet_ts, packet = self._packets.get(timeout=0.2)
             except self._queue_mod.Empty:
@@ -1023,9 +1065,9 @@ class Call:
             elif stats is not None:
                 far_active_frames = 0
             if stats is not None and stats.far_active and speech_at is None:
-                # AEC path while Corry's voice (or its echo tail) is
+                # AEC path while the agent's voice (or its echo tail) is
                 # in the near end: only unexplained, voiced residual
-                # energy counts as Hiten speaking.  Echo is dropped
+                # energy counts as the owner speaking.  Echo is dropped
                 # here however loud; quiet speech over echo scores.
                 threshold = max(280.0, min(noise_floor * 2.5, 420.0))
                 evidence = ((stats.near_rms > 3000
@@ -1090,20 +1132,27 @@ class Call:
                 else:
                     pre_roll.append(packet)
                 continue
-            if far_playing and stats is None:
+            if (stats is None and packet_ts
+                    and packet_ts < self._speaking_until + 0.60):
                 # Legacy fallback (aec_available=0): our voice is
-                # playing; only sustained loud speech is barge-in,
-                # the rest is assumed echo and dropped.
-                if packet is not None and rms(packet) > 900:
+                # playing (or its 0.60s echo tail); only sustained
+                # decisive speech is barge-in, the rest is assumed
+                # echo and dropped -- never emitted as an utterance.
+                # Bar raised 900/15f -> 1400/25f: phone-speaker echo
+                # RMS~1500 passed the old gate and interrupted our
+                # own replies (out-soe4s6). Quiet barge-in is delayed
+                # ~0.5s; decisive barge-in still works. Remove once
+                # AEC=1 is proven live.
+                if packet is not None and rms(packet) > 1400:
                     loud_run.append(packet)
-                    if len(loud_run) >= 15:  # ~0.3s
+                    if len(loud_run) >= 25:  # ~0.5s
                         buffer = bytearray(b"".join(loud_run))
                         buffer_frames = len(loud_run)
                         voiced_frames = len(loud_run)
                         conf_frames = 0
                         echo_contaminated = True
                         trailing_silence_frames = 0
-                        speech_at = now - 0.3
+                        speech_at = now - 0.5
                         last_voice = now
                         self.vad_speaking.set()
                         loud_run = []
@@ -1437,7 +1486,7 @@ def converse(client, call, greeting, greeting_hinglish, max_seconds, log):
         pcm = call.next_utterance(client, deadline)
         if pcm is None:
             break
-        # Instant filler in Corry's own voice so the call never goes blank
+        # Instant filler in the agent's own voice so the call never goes blank
         # while STT + LLM think.
         try:
             with open("filler.wav", "rb") as f:
@@ -1485,8 +1534,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
     parser.add_argument("mode", choices=["listen", "call"])
+    _owner_tts = (os.environ.get("OWNER_TTS_NAME", "").strip()
+                  or OWNER_NAME)
     parser.add_argument("--greeting", default=(
-        "Hi Hi-ten, Corry here. Boliye, kya kaam hai?"))
+        f"Hi {_owner_tts + ', ' if _owner_tts else ''}"
+        f"{AGENT_NAME} here. Boliye, kya kaam hai?"))
     parser.add_argument("--wait-seconds", type=int, default=600)
     parser.add_argument("--max-seconds", type=int, default=600)
     args = parser.parse_args()
@@ -1521,9 +1573,9 @@ def main():
         # Caller allowlist (audit A3): the legacy converse path has
         # no screening, so strangers are rejected here; screened
         # calls go through relay.py.
-        from screening import is_hiten
+        from screening import is_owner
         caller_uri = uri_of(invite.header("from")) or ""
-        if not is_hiten(caller_uri):
+        if not is_owner(caller_uri):
             print(f"Rejected non-allowlisted caller "
                   f"hash={_caller_hash(caller_uri)}", file=sys.stderr)
             client.respond(invite, 603, "Decline")
@@ -1640,8 +1692,9 @@ def outbound(client, cfg, args, log):
             call.set_codec(*choice)
             print(f"TIMING codec codec={choice[0]} pt={choice[1]} "
                   f"rate={call.sample_rate} "
-                  f"aec_available={int(AEC_AVAILABLE)} "
-                  f"aec_engine={AEC_ENGINE or 'none'}", file=sys.stderr)
+                  f"aec_available={int(aec_status()[0])} "
+                  f"aec_engine={aec_status()[1] or 'none'}",
+                  file=sys.stderr)
             seconds, refresher = parse_session_expires(
                 msg.header("session-expires"))
             call.set_dialog(target, to_tag, sdp,
