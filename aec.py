@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Real acoustic echo cancellation (AEC) for Corry calls (Part 2B).
+"""Real acoustic echo cancellation (AEC) for relay calls (Part 2B).
 
-Why: amplitude-only barge-in cannot tell Corry's own voice echoing back
-from Hiten's phone speaker (loud echo RMS~1500) from Hiten quietly
+Why: amplitude-only barge-in cannot tell the agent's own voice echoing
+back from the owner's phone speaker (loud echo RMS~1500) from the owner quietly
 barging in (RMS~500).  Lowering RMS thresholds trades one failure for
 the other.  This module cancels the echo using the far-end reference
 (the exact PCM the sender thread put on the wire) and hands the VAD a
@@ -11,7 +11,8 @@ the echo path cannot explain.  Echo-only frames have unexplained ~0
 even when nonlinear speakerphone distortion leaves a residual floor;
 double-talk (quiet speech over loud echo) keeps unexplained ~= speech.
 
-Engines, in preference order (env CORRY_AEC=auto|speex|off):
+Engines, in preference order (env AEC_MODE=auto|speex|off;
+legacy CORRY_AEC honoured):
   1. SpeexDSP via ctypes on libspeexdsp.so.1 (BSD-3-Clause, Xiph;
      tested 1.2.1-1ubuntu3; runner installs libspeexdsp1).  MDF
      adaptive filter + speex_preprocess residual echo suppression.
@@ -58,14 +59,47 @@ def _load_speex():
 
 
 _SPEEX = _load_speex() if _np is not None else None
-_env = os.environ.get("CORRY_AEC", "auto").strip().lower()
-if _env == "off" or _np is None:
-    AEC_ENGINE = None
-elif _env == "speex":
-    AEC_ENGINE = "speex" if _SPEEX else None
-else:  # auto
-    AEC_ENGINE = "speex" if _SPEEX else None
+
+
+def _aec_env():
+    return (os.environ.get("AEC_MODE")
+            or os.environ.get("CORRY_AEC", "auto")).strip().lower()
+
+
+def _compute_engine():
+    if _aec_env() == "off" or _np is None:
+        return None
+    return "speex" if _SPEEX else None
+
+
+AEC_ENGINE = _compute_engine()
 AEC_AVAILABLE = AEC_ENGINE is not None
+
+
+def refresh_aec_availability():
+    """Lazy-retry load: on the runner, numpy arrives via background
+    pip AFTER this module is first imported, so the import-time
+    probe permanently saw _np=None and AEC never enabled
+    (aec_available=0 on every live call incl. out-soe4s6, despite
+    libspeexdsp being installed). Callers (converse.Call init + VAD
+    loop) retry here once pip may have landed; mirrors
+    relay.ensure_pip_packages_visible(). Returns AEC_AVAILABLE."""
+    global _np, _SPEEX, AEC_ENGINE, AEC_AVAILABLE
+    if AEC_AVAILABLE:
+        return True
+    if _np is None:
+        try:
+            import importlib
+            importlib.invalidate_caches()
+            import numpy as _np_retry
+            _np = _np_retry
+        except Exception:  # noqa: BLE001 - still not installed
+            return False
+    if _SPEEX is None:
+        _SPEEX = _load_speex()
+    AEC_ENGINE = _compute_engine()
+    AEC_AVAILABLE = AEC_ENGINE is not None
+    return AEC_AVAILABLE
 
 
 def _to16k(pcm: bytes, rate: int):
@@ -259,6 +293,7 @@ class AecProcessor:
     """
 
     def __init__(self, engine=None):
+        refresh_aec_availability()
         self.engine_name = engine or AEC_ENGINE
         self._engine = None
         if self.engine_name == "speex" and _SPEEX:
