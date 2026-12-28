@@ -23,13 +23,12 @@ import os
 import re
 import subprocess
 import sys
-from envutil import env_int, env_str
 
-_TZ_OFFSET_MIN = env_int("LOCAL_TZ_OFFSET_MIN", 330)
-_TZ_LABEL = env_str("LOCAL_TZ_LABEL", "IST")
+_TZ_OFFSET_MIN = int(os.environ.get("LOCAL_TZ_OFFSET_MIN", "330"))
+_TZ_LABEL = os.environ.get("LOCAL_TZ_LABEL", "IST")
 LOCAL_TZ = datetime.timezone(datetime.timedelta(minutes=_TZ_OFFSET_MIN), _TZ_LABEL)
-USAGE_CMD = env_str("USAGE_STATUS_CMD", "subscription-status")
-GWS_CLI = env_str("HATCH_GWS_CLI", "/opt/hatch/bin/hatch_gws_cli")
+USAGE_CMD = os.environ.get("USAGE_STATUS_CMD", "subscription-status")
+GWS_CLI = os.environ.get("HATCH_GWS_CLI", "/opt/hatch/bin/hatch_gws_cli")
 AGENT_NAME = os.environ.get("AGENT_NAME", "").strip() or "Muse"
 
 TIMEOUT = 4.5  # seconds, hard cap per check
