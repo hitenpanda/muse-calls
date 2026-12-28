@@ -72,6 +72,7 @@ class FakeBus:
         self.hold_turns = set()
         self.reply_event = threading.Event()
         self.published = []
+        self.interim_done_at = None  # calm-wait line finished at
         self.chunks = None
         self.chunk_turn_played = None
 
@@ -86,6 +87,11 @@ class FakeBus:
     def pop_end_call(self, turn):
         return bool(self.reply_flags.pop(turn, {}).get("end_call"))
 
+    def interim_status(self, turn):
+        if self.interim_done_at is None:
+            return False, None
+        return True, self.interim_done_at
+
 
 def wav_bytes(rate=8000, seconds=0.2):
     buf = io.BytesIO()
@@ -97,7 +103,7 @@ def wav_bytes(rate=8000, seconds=0.2):
     return buf.getvalue()
 
 
-def run_serve(call, bus, play_hold, mode="hiten", hold_after=0.3,
+def run_serve(call, bus, play_hold, mode="owner", hold_after=0.3,
               reply_wait=10):
     played = []
     turns = relay.serve(
@@ -124,6 +130,7 @@ def play_hold(lang, stop_event):
 
 
 call.say()
+bus.interim_done_at = time.time() + 0.1  # calm-wait line, then music
 t0 = time.time()
 threading.Timer(1.2, lambda: (bus.replies.__setitem__(1, wav_bytes()),
                                bus.reply_event.set())).start()
@@ -143,6 +150,7 @@ check("reply stopped hold and played",
 call, bus = FakeCall(), FakeBus()
 events.clear()
 call.say()
+bus.interim_done_at = time.time() + 0.1
 
 
 def barge():
@@ -195,7 +203,7 @@ threading.Timer(0.9, lambda: (bus.replies.__setitem__(1, wav_bytes()),
 threading.Timer(1.3, call.ended.set).start()
 t0 = time.time()
 run_serve(call, bus, play_hold, hold_after=60)
-check("explicit --hold does NOT start hold early (8s rule)",
+check("explicit --hold alone starts NO music (needs calm line)",
       events == [], f"({events})")
 
 print()
