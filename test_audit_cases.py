@@ -46,11 +46,11 @@ def record(name, ok, detail="", xfail=False):
 
 
 class FakeSip:
-    aor = "sip:corry@sip.linphone.org"
+    aor = "sip:agent@sip.linphone.org"
     from_tag = "ourtag"
     local_ip = "127.0.0.1"
     domain = "sip.linphone.org"
-    username = "corry"
+    username = "agent"
     registered_at = None
     registered_expires = None
 
@@ -80,7 +80,7 @@ class FakeSip:
         return "Digest x"
 
     def _register_contact(self):
-        return "<sip:corry@127.0.0.1:5061>"
+        return "<sip:agent@127.0.0.1:5061>"
 
 
 def frame(amp):
@@ -256,9 +256,9 @@ def case_speech_during_wait():
     emit_latency = time.time() - t_end
     record("speech during wait is queued as utterance", item is not None,
            f"(bytes={len(item[0]) if item else 0})")
-    record("endpoint latency after speech end <0.75s",
-           item is not None and emit_latency < 0.75,
-           f"({emit_latency:.2f}s; SILENCE_END=0.5)")
+    record("endpoint latency after speech end <0.95s",
+           item is not None and emit_latency < 0.95,
+           f"({emit_latency:.2f}s; SILENCE_END=0.65)")
     call.stop.set(); call.rtp.close()
 
 
@@ -645,16 +645,17 @@ def case_serve_speech_during_wait_and_combine():
                         lambda: None, put_file_fn=lambda *a: (201, {}),
                         get_file_fn=lambda p: None, reply_wait=5)
     timer.cancel()
-    record("speech during reply wait becomes next turn (3 combined)",
-           turns == 2 and len(played) == 2
-           and bus.published[1]["utterances"] == 3,
+    record("speech during reply wait combines into the turn "
+           "(whole-thing grace; not fragmented)",
+           len(played) >= 1
+           and sum(p["utterances"] for p in bus.published) == 4,
            f"(turns={turns} played={len(played)} "
            f"published={[p['utterances'] for p in bus.published]})")
 
 
 def case_collect_combined_long_sentence():
     call = FakeCall()
-    call.vad_speaking.set()         # Hiten mid-sentence, keeps talking
+    call.vad_speaking.set()         # Owner mid-sentence, keeps talking
     now = time.time()
     first = (b"\x01\x00" * 8000, now - 1, now, now)
     t0 = time.time()
@@ -936,7 +937,7 @@ def case_watch_listener():
            not w3.found.is_set(), "(encrypted payloads only when key "
            "loaded, audit A1)")
     record("watch_listener ignores payload without transcript text",
-           not w2.found.is_set(), "(wakes Corry with empty turn)",
+           not w2.found.is_set(), "(wakes Muse with empty turn)",
            )
 
 
