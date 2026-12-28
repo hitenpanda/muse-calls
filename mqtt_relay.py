@@ -137,6 +137,16 @@ class MqttRelay:
         else:
             raw = socket.create_connection((BROKER, PORT),
                                            timeout=self.timeout)
+        # Realtime chunks/transcripts: Nagle + delayed ACK can
+        # hold a small publish for hundreds of ms (live
+        # out-gkd8tm/out-k1cylc chunk-0 publish->runner was a
+        # consistent ~0.93-0.99s). NODELAY is safe here: every
+        # send is a complete MQTT packet, never a byte stream
+        # that benefits from coalescing.
+        try:
+            raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         ctx = ssl.create_default_context()
         self.sock = ctx.wrap_socket(raw, server_hostname=BROKER)
         self.sock.settimeout(self.timeout)
