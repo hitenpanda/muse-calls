@@ -7,9 +7,13 @@ mock runner flow: transcript -> detect -> publish end_call flag ->
 play sign-off -> send BYE -> status ended -> listener chain continues.
 Run: python3 test_goodbye.py
 """
+import os
 import random
 import sys
 
+os.environ.setdefault("OWNER_NAME", "Owner")
+os.environ.setdefault("OWNER_TTS_NAME", "Own-er")
+os.environ.setdefault("OWNER_TTS_NAME_HI", "ओनर")
 from goodbye import (SIGNOFFS, detect_goodbye, phoneticize_for_tts,
                      pick_signoff)
 
@@ -24,7 +28,7 @@ def check(name, cond, detail=""):
 
 # ---------------------------------------------------------- positives
 POSITIVES = [
-    "bye", "Bye!", "bye bye", "goodbye", "Good bye Corry",
+    "bye", "Bye!", "bye bye", "goodbye", "Good bye Muse",
     "ok bye", "chal bye", "chalo bye", "theek hai bye",
     "hanging up for now", "I'm hanging up", "hang up now",
     "ok talk later", "talk to you later", "catch you later",
@@ -73,23 +77,23 @@ r = detect_goodbye("ok bye")
 check("plain bye has no task", r.is_goodbye and not r.has_task)
 
 # -------------------------------------------------------- pronunciation
-check("en phoneticize", phoneticize_for_tts("Hi Hiten, Hiten's sheet")
-      == "Hi Hi-ten, Hi-ten's sheet")
-check("hi phoneticize", phoneticize_for_tts("Haan Hiten", "hi")
-      == "Haan हितेन")
+check("en phoneticize", phoneticize_for_tts("Hi Owner, Owner's sheet")
+      == "Hi Own-er, Own-er's sheet")
+check("hi phoneticize", phoneticize_for_tts("Haan Owner", "hi")
+      == "Haan ओनर")
 check("chat spelling untouched by detector",
-      "Hiten" in pick_signoff("en")["chat"])
+      "Owner" in pick_signoff("en")["chat"])
 
 # ------------------------------------------------------------ sign-offs
 for lang in ("en", "hi"):
     lines = SIGNOFFS[lang]
     check(f"{lang} sign-offs unique",
           len({l['tts'] for l in lines}) == len(lines) == 6)
-    needle = "Hi-ten" if lang == "en" else "हितेन"
+    needle = "Own-er" if lang == "en" else "ओनर"
     check(f"{lang} sign-offs name phoneticised",
           all(needle in l["tts"] for l in lines))
-    check(f"{lang} sign-offs no plain Hiten in TTS",
-          all("Hiten" not in l["tts"] for l in lines))
+    check(f"{lang} sign-offs no plain Owner in TTS",
+          all("Owner" not in l["tts"] for l in lines))
 rng = random.Random(7)
 prev, repeats = None, 0
 for _ in range(60):
