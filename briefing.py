@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Morning Jarvis briefing builder.
 
-Agent-driven: Corry fills a JSON with live items (Gmail, usage, etc.),
+Agent-driven: the agent fills a JSON with live items (Gmail, usage, etc.),
 this produces (a) a natural Hinglish spoken script for the 10am call
 (< ~45s before the closing question) and (b) a short WhatsApp version.
 
@@ -25,22 +25,36 @@ Empty items -> quiet-day script. Output: <prefix>.spoken.txt,
 """
 import argparse
 import datetime
+import os
+import re
 import json
 import random
 import sys
 
-# Spoken script is TTS input: the name is spelled "Hi-ten" so it
-# synthesises as "hi-ten" / हितेन (PRONUNCIATION.md); if rendering
-# with --language hi, use हितेन for the name instead. WhatsApp text below
-# keeps the normal spelling "Hiten" — never send phonetic to a human.
-GREETINGS = [
-    "Good morning Hi-ten! Main Corry. Chai ho gayi? Aaj ka din shuru karte hain.",
-    "Subah bakhair Hi-ten, Corry yahan hai. Kal ka din gaya, aaj fresh start hai.",
-    "Morning Hi-ten! Corry bol rahi hoon. Aaj ke liye ready ho?",
-    "Hello Hi-ten, good morning. Main Corry, tumhari subah ki briefing lekar aayi hoon.",
-    "Uth gaye Hi-ten? Corry here. Aaj kuch bada karte hain.",
-    "Good morning, Hi-ten. Corry speaking — pehle briefing, phir action.",
-]
+# Names from env (OWNER_NAME / OWNER_TTS_NAME / AGENT_NAME); spoken
+# script is TTS input so it uses the TTS spelling. Generic defaults
+# omit the owner name cleanly.
+OWNER_TTS_NAME = (os.environ.get("OWNER_TTS_NAME", "").strip()
+                  or os.environ.get("OWNER_NAME", "").strip())
+AGENT_NAME = os.environ.get("AGENT_NAME", "").strip() or "Muse"
+
+
+def _render(text):
+    text = (text.replace("{owner}", OWNER_TTS_NAME)
+                .replace("{agent}", AGENT_NAME))
+    text = re.sub(r"\s+([,.!?])", r"\1", text)
+    text = re.sub(r",([.!?])", r"\1", text)
+    return re.sub(r"\s{2,}", " ", text).strip()
+
+
+GREETINGS = [_render(g) for g in [
+    "Good morning {owner}! Main {agent}. Chai ho gayi? Aaj ka din shuru karte hain.",
+    "Subah bakhair {owner}, {agent} yahan hai. Kal ka din gaya, aaj fresh start hai.",
+    "Morning {owner}! {agent} bol rahi hoon. Aaj ke liye ready ho?",
+    "Hello {owner}, good morning. Main {agent}, tumhari subah ki briefing lekar aayi hoon.",
+    "Uth gaye {owner}? {agent} here. Aaj kuch bada karte hain.",
+    "Good morning, {owner}. {agent} speaking — pehle briefing, phir action.",
+]]
 
 GROUP_INTROS = {
     "University": "University se",
@@ -50,7 +64,7 @@ GROUP_INTROS = {
 }
 DEFAULT_INTRO = "Ek update hai"
 
-QUESTION = "Toh batao Hi-ten, aaj sabse pehle kya karein?"
+QUESTION = _render("Toh batao {owner}, aaj sabse pehle kya karein?")
 
 
 def spoken_script(data):
@@ -129,7 +143,7 @@ SAMPLE = {
     ],
     "usage_percent_used": 7,
     "usage_reset": "3 January, raat 12:02",
-    "reel_url": "https://www.instagram.com/reel/DhaIgZ4of39/",
+    "reel_url": "https://example.com/reel",
 }
 
 
