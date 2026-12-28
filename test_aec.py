@@ -88,11 +88,11 @@ def to_pcm(x):
 
 
 class FakeSip:
-    aor = "sip:corry@sip.linphone.org"
+    aor = "sip:agent@sip.linphone.org"
     from_tag = "ourtag"
     local_ip = "127.0.0.1"
     domain = "sip.linphone.org"
-    username = "corry"
+    username = "agent"
     registered_at = None
     registered_expires = None
 
@@ -119,7 +119,7 @@ class FakeSip:
         return "Digest x"
 
     def _register_contact(self):
-        return "<sip:corry@127.0.0.1:5061>"
+        return "<sip:agent@127.0.0.1:5061>"
 
 
 class FakeRtpSocket:
