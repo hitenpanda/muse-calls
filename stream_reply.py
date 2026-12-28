@@ -582,6 +582,10 @@ class ChunkReceiver:
         self.played_any = False
         self.complete = False
         self.interim_played = False
+        self.interim_done_ts = None  # final interim chunk fed at
+        self.interim_first_ts = None
+        self.interim_bytes = 0
+        self.interim_rate = RATE_OUT
         self._interim_active = False
         self.rate = RATE_OUT     # PCM rate of current turn's chunks
 
@@ -594,6 +598,9 @@ class ChunkReceiver:
             self.played_any = False
             self.complete = False
             self.interim_played = False
+            self.interim_done_ts = None
+            self.interim_first_ts = None
+            self.interim_bytes = 0
             self._interim_active = False
 
     def feed(self, payload):
@@ -646,11 +653,28 @@ class ChunkReceiver:
                 else:
                     self.played_any = True
             if self.final_seq is not None \
-                    and self.next_seq == self.final_seq \
-                    and not interim:
-                self.complete = True
+                    and self.next_seq == self.final_seq:
+                if interim:
+                    # Calm-wait line fully received: serve() starts
+                    # hold music promptly after it (2026-12-28 live
+                    # failure: music never played after interim).
+                    self.interim_done_ts = time.time()
+                else:
+                    self.complete = True
             self.next_seq += 1
         return out
+
+    def interim_music_due_ts(self):
+        """When hold music may start after the calm-wait line:
+        after the line's audio has actually finished playing
+        (chunks arrive faster than realtime), +0.2s gap."""
+        if self.interim_done_ts is None:
+            return None
+        due = self.interim_done_ts + 0.4
+        if self.interim_first_ts is not None and self.interim_bytes:
+            audio_s = self.interim_bytes / (self.interim_rate * 2)
+            due = max(due, self.interim_first_ts + audio_s + 0.2)
+        return due
 
     def needs_fallback(self):
         return (self.final_seq is not None and not self.complete
