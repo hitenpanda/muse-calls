@@ -3,7 +3,7 @@
 
 Agent side: run /opt/hatch/bin/tts --stream --format wav and publish
 the native 24kHz s16 mono PCM in chunks over MQTT topic
-corry-relay/<session>/down-chunk so the runner can start playing ~1s
+<namespace>/<session>/down-chunk so the runner can start playing ~1s
 after the agent starts speaking synthesis instead of waiting for the
 full TTS + ffmpeg + full-WAV upload. Chunks stay at 24kHz: the runner
 resamples to 48kHz on opus calls (keeping the clarity G.711 throws
@@ -73,7 +73,8 @@ BYTES_PER_S_OUT = RATE_OUT * 2  # s16 mono
 
 
 def chunk_topic(session):
-    return f"corry-relay/{session}/down-chunk"
+    from mqtt_relay import topic
+    return topic(session, "down-chunk")
 
 
 # ------------------------------------------------------------------ DSP
@@ -287,7 +288,7 @@ def send_streaming_reply(session, turn, text, language="en",
                          try_warm=True, interim=False):
     """Full agent-side send. Returns stats dict. The name is
     phoneticised for TTS here (Hi-ten / हितेन) so no caller can
-    forget; chat text elsewhere keeps "Hiten".
+    forget; chat text elsewhere keeps the normal spelling.
 
     Stale/partial guard (watcher_contract.stale_check) runs before
     TTS and again before chunk 0 / every chunk: a newer turn
@@ -380,7 +381,7 @@ def send_streaming_reply(session, turn, text, language="en",
             connect_started = time.monotonic()
             try:
                 from mqtt_relay import MqttRelay, unique_client_id
-                mqtt = MqttRelay(client_id=unique_client_id("corry-agent", session),
+                mqtt = MqttRelay(client_id=unique_client_id("muse-agent", session),
                                  clean_session=False).connect()
                 mqtt_timing["mqtt_connect_ms"] = round(
                     (time.monotonic() - connect_started) * 1000)
@@ -628,7 +629,7 @@ def run_warm_sender(idle_seconds=1800):
         from mqtt_relay import MqttRelay, unique_client_id
         started = time.monotonic()
         state["mqtt"] = MqttRelay(
-            client_id=unique_client_id("corry-agent-warm"),
+            client_id=unique_client_id("muse-agent-warm"),
             clean_session=True).connect()
         agent_timing("mqtt_connect", None, None,
                      connect_ms=round(
@@ -668,7 +669,7 @@ def run_warm_sender(idle_seconds=1800):
                         started = time.monotonic()
                         mqtt = MqttRelay(
                             client_id=unique_client_id(
-                                "corry-agent-warm"),
+                                "muse-agent-warm"),
                             clean_session=True).connect()
                         state["mqtt"] = mqtt
                         agent_timing(
@@ -779,7 +780,7 @@ class ChunkReceiver:
             return []  # stale
         interim = bool(payload.get("interim"))
         if interim and not self._interim_active:
-            # Live calm-wait line (Hiten 2026-12-28): plays, but is
+            # Live calm-wait line (2026-12-28): plays, but is
             # NOT the reply. Separate seq space; real reply follows.
             self._interim_active = True
             self.next_seq = 0
