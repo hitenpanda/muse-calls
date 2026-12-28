@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal SIP client written for Hiten's free Linphone calling setup.
+"""Minimal SIP client for a free Linphone calling setup.
 
 Standard library only, no third-party code. Supports:
   - REGISTER with MD5 digest auth (TLS, TCP, or UDP)
@@ -10,7 +10,7 @@ Standard library only, no third-party code. Supports:
 
 Config comes from a JSON file (keep it chmod 600):
   {"username": "corry", "password": "...", "domain": "sip.linphone.org",
-   "target": "peer", "display_name": "Corry", "transport": "tls"}
+   "target": "peer", "display_name": "Muse", "transport": "tls"}
 
 Usage:
   sip_client.py --config config.json register-test
@@ -381,7 +381,8 @@ class SipClient:
         self.username = cfg["username"]
         self.password = cfg["password"]
         self.domain = cfg.get("domain", "sip.linphone.org")
-        self.display_name = cfg.get("display_name", "Corry")
+        self.display_name = cfg.get("display_name") or os.environ.get(
+            "AGENT_NAME", "").strip() or "Muse"
         self.transport = cfg.get("transport", "tls").lower()
         self.sock = None
         self.buffer = b""
@@ -519,7 +520,7 @@ class SipClient:
             f"Call-ID: {call_id or self.call_id}",
             f"CSeq: {sent_cseq} {method}",
             f"Contact: {contact or self._contact()}",
-            "User-Agent: CorrySIP/1.0",
+            "User-Agent: MuseCallsSIP/1.0",
         ]
         if auth:
             lines.append(f"{auth_header}: {auth}")
@@ -793,7 +794,7 @@ class SipClient:
             f"Call-ID: {invite.header('call-id')}",
             f"CSeq: {invite.header('cseq')}",
             f"Contact: {self._contact()}",
-            "User-Agent: CorrySIP/1.0",
+            "User-Agent: MuseCallsSIP/1.0",
         ]
         for name, value in (extra_headers or {}).items():
             lines.append(f"{name}: {value}")
