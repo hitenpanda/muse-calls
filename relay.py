@@ -43,7 +43,8 @@ import uuid
 
 import mqtt_crypto
 import stt_backend
-from converse import (OPUS_AVAILABLE, Call, build_sdp, choose_codec,
+from converse import (AEC_AVAILABLE, AEC_ENGINE, OPUS_AVAILABLE,
+                      Call, build_sdp, choose_codec,
                       guess_language, parse_sdp_audio, wav_to_pcm)
 from sip_client import (ConnectionClosed, SipClient, _caller_hash,
                         load_config, log_sip, parse_session_expires,
@@ -529,7 +530,9 @@ def dial_out(client, cfg, session):
                 return None, 488
             log_timing("codec", codec=choice[0], pt=choice[1],
                        rate=call.sample_rate,
-                       opus_available=int(OPUS_AVAILABLE))
+                       opus_available=int(OPUS_AVAILABLE),
+                       aec_available=int(AEC_AVAILABLE),
+                       aec_engine=AEC_ENGINE or "none")
             seconds, refresher = parse_session_expires(
                 msg.header("session-expires"))
             call.set_dialog(target, to_tag, sdp,
@@ -1383,6 +1386,8 @@ def main():
                stt_backend=stt_backend_name,
                stt_language=stt_language,
                opus_available=int(OPUS_AVAILABLE),
+               aec_available=int(AEC_AVAILABLE),
+               aec_engine=AEC_ENGINE or "none",
                mode=args.mode, wait_s=args.wait_seconds,
                max_s=args.max_seconds)
 
@@ -1896,7 +1901,9 @@ def main():
         active.update(bus=bus, session=session)
         set_status(session, "listening", bus)
         log_timing("listening", encrypted=int(bool(key_holder.get("key"))),
-                   opus_available=int(OPUS_AVAILABLE))
+                   opus_available=int(OPUS_AVAILABLE),
+                   aec_available=int(AEC_AVAILABLE),
+                   aec_engine=AEC_ENGINE or "none")
         if os.environ.get("ANNOUNCE_SESSION") == "1":
             threading.Thread(
                 target=put_file,
@@ -1965,6 +1972,8 @@ def main():
         log_timing("codec", codec=choice[0], pt=choice[1],
                    rate=call.sample_rate,
                    opus_available=int(OPUS_AVAILABLE),
+                   aec_available=int(AEC_AVAILABLE),
+                   aec_engine=AEC_ENGINE or "none",
                    screening=int(screening_mode))
         to_tag = uuid.uuid4().hex[:12]
         seconds, refresher = parse_session_expires(
