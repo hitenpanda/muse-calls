@@ -24,19 +24,20 @@ Why ctypes on libopus instead of a pip package:
 Media parameters (RFC 7587 / RFC 6716):
   - 48kHz mono s16 PCM internally, 20ms frames (960 samples, 1920 bytes).
   - RTP clock 48000, timestamp increment 960/frame, dynamic PT 111.
-  - Encoder: APPLICATION_VOIP, 48kbps VBR, complexity 8, in-band FEC on
-    with packet_loss_perc=15, DTX OFF (raised 2026-12-28: Hiten
-    reported clarity drops live; bandwidth is not the constraint).
+  - Encoder: APPLICATION_VOIP, 64kbps VBR, complexity 10, in-band FEC
+    on with packet_loss_perc=10, DTX OFF (32k/c5/fec10 -> 48k/c8/fec15
+    2026-12-28 after clarity drops; -> 64k/c10/fec10 later that day
+    when Hiten disliked the voice on out-k1cylc: bandwidth is not the
+    constraint, and fec15 diverts more of the budget from the main
+    stream to redundancy than the observed loss needs).
     DTX off justification: our sender emits a frame every 20ms for the
     whole call by design (silence keepalive; the stream must never stall
     or the far end / NAT binding times out). DTX would only shrink those
     silence packets to 1 byte -- bandwidth is not the constraint -- while
     risking clipped speech onsets and far-end comfort-noise artefacts
     after every pause. Keep every frame full-rate and predictable.
-  - Complexity 5: measured ~0.3ms/encode on this throttled VM (1.5 CPU);
-    a GitHub runner core is faster. Complexity 10 roughly triples that
-    for a small quality gain at 32kbps; 5 leaves huge headroom next to
-    whisper STT running on the same box.
+  - Complexity 10: ~1ms/encode worst case on a throttled core, still
+    5% of the 20ms frame budget next to whisper STT on the runner.
 """
 import ctypes
 import ctypes.util
@@ -51,9 +52,9 @@ FRAME_BYTES = FRAME_SAMPLES * 2                     # 1920, s16 mono
 TS_INCREMENT = FRAME_SAMPLES                        # RTP clock = 48kHz
 DEFAULT_OPUS_PT = 111
 TELEPHONE_EVENT_PT = 101
-DEFAULT_BITRATE = 48000
-DEFAULT_COMPLEXITY = 8
-DEFAULT_PACKET_LOSS_PERC = 15
+DEFAULT_BITRATE = 64000
+DEFAULT_COMPLEXITY = 10
+DEFAULT_PACKET_LOSS_PERC = 10
 
 # libopus constants
 _OPUS_APPLICATION_VOIP = 2048
@@ -412,8 +413,11 @@ def opus_fmtp(pt=DEFAULT_OPUS_PT, bitrate=DEFAULT_BITRATE):
     # RFC 7587: rtpmap channels MUST be 2 for opus even when mono; the
     # stereo=0 fmtp asks the peer to send mono. useinbandfec=1 asks the
     # peer to enable FEC toward us; maxaveragebitrate caps their rate.
+    # maxplaybackrate/sprop-maxcapturerate: explicitly allow fullband
+    # both ways; some endpoints otherwise cap playback bandwidth.
     return (f"a=fmtp:{pt} minptime=10;useinbandfec=1;"
-            f"maxaveragebitrate={bitrate};stereo=0;sprop-stereo=0")
+            f"maxaveragebitrate={bitrate};maxplaybackrate=48000;"
+            f"sprop-maxcapturerate=48000;stereo=0;sprop-stereo=0")
 
 
 def audio_media_lines(port, opus_pt=DEFAULT_OPUS_PT, include_opus=True,
@@ -568,38 +572,122 @@ def _pack(samples) -> bytes:
     return struct.pack(f"<{len(clipped)}h", *clipped) if clipped else b""
 
 
+def _fir_coeffs(half_taps=16, cutoff=0.92):
+    """Blackman windowed-sinc lowpass, 2*half_taps+1 taps, DC gain 1."""
+    import math
+    coeffs = []
+    for k in range(-half_taps, half_taps + 1):
+        x = k * cutoff
+        sinc = 1.0 if abs(x) < 1e-9 else math.sin(math.pi * x) / (math.pi * x)
+        t = k / half_taps
+        win = (0.42 - 0.5 * math.cos(math.pi * (t + 1))
+               + 0.08 * math.cos(2 * math.pi * (t + 1)))
+        coeffs.append(sinc * win)
+    total = sum(coeffs)
+    return [c / total for c in coeffs]
+
+
+def _interp(src, pos, half_taps=8, cutoff=0.92):
+    """Windowed-sinc interpolation at fractional index pos (pure
+    python fallback; numpy path below is the normal one). Linear
+    interpolation (the old upsample) rolls off sibilance and leaves
+    imaging: 36dB SNR vs a soxr reference on reply-out-k1cylc-1."""
+    import math
+    lo = int(math.floor(pos))
+    acc = wsum = 0.0
+    n = len(src)
+    for k in range(lo - half_taps + 1, lo + half_taps + 1):
+        x = (pos - k) * cutoff
+        t = (pos - k) / half_taps
+        if abs(t) >= 1.0:
+            continue
+        win = (0.42 - 0.5 * math.cos(math.pi * (t + 1))
+               + 0.08 * math.cos(2 * math.pi * (t + 1)))
+        w = (1.0 if abs(x) < 1e-9
+             else math.sin(math.pi * x) / (math.pi * x)) * win
+        idx = 0 if k < 0 else (n - 1 if k >= n else k)
+        acc += src[idx] * w
+        wsum += w
+    return acc / wsum if wsum else 0.0
+
+
 def upsample(pcm: bytes, src_rate: int, dst_rate: int = SAMPLE_RATE) -> bytes:
-    """Linear-interpolation upsample (8k/24k -> 48k). For TTS, prefer
-    decoding the MP3 straight at 48k (miniaudio sample_rate=48000); this
-    is for WAV assets that only exist at a lower rate."""
+    """Windowed-sinc upsample (24k TTS -> 48k opus, 8k assets -> 48k).
+    Same output length as the old linear version (len * ratio).
+    Numpy FIR when available (runner has it for STT/AEC): a 0.3s
+    chunk resamples in ~1ms, vs ~0.4s for a naive python kernel --
+    chunk 0 latency must not pay for clarity."""
     if src_rate == dst_rate:
         return pcm
     src = _samples(pcm)
     if not src:
         return b""
     ratio = dst_rate / src_rate
-    out = []
-    for i in range(int(len(src) * ratio)):
-        pos = i / ratio
-        lo = int(pos)
-        hi = min(lo + 1, len(src) - 1)
-        frac = pos - lo
-        out.append(src[lo] * (1 - frac) + src[hi] * frac)
-    return _pack(out)
+    try:
+        import numpy as np
+        x = np.asarray(src, dtype=np.float64)
+        if ratio == int(ratio):
+            r = int(ratio)
+            up = np.zeros(len(x) * r)
+            up[::r] = x
+            # cutoff in output-rate terms: keep src band, kill images
+            coeffs = np.asarray(_fir_coeffs(16 * r, 0.92 / r)) * r
+            y = np.convolve(np.pad(up, len(coeffs) // 2, mode="edge"),
+                            coeffs, mode="valid")
+            return _pack(y[:len(x) * r].tolist())
+    except Exception:  # noqa: BLE001 - fall through to python kernel
+        pass
+    if ratio == 2.0:
+        out = [0.0] * (len(src) * 2)
+        out[0::2] = src
+        for i in range(len(src)):
+            out[2 * i + 1] = _interp(src, i + 0.5)
+        return _pack(out)
+    return _pack([_interp(src, i / ratio)
+                  for i in range(int(len(src) * ratio))])
 
 
 def downsample(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
-    """Decimate with a box anti-alias filter (48k -> 16k for whisper,
-    48k -> 8k for the legacy VAD pipeline). Integer ratios only."""
+    """Decimate with a windowed-sinc anti-alias filter (48k -> 16k
+    whisper, 24k/48k -> 8k G.711). The old box average aliases HF
+    back into the voice band as harshness. Integer ratios only."""
     if src_rate == dst_rate:
         return pcm
     if src_rate % dst_rate:
         raise ValueError(f"non-integer ratio {src_rate}->{dst_rate}")
     factor = src_rate // dst_rate
     src = _samples(pcm)
+    try:
+        import numpy as np
+        coeffs = np.asarray(_fir_coeffs(16 * factor, 0.92 / factor))
+        x = np.asarray(src, dtype=np.float64)
+        y = np.convolve(np.pad(x, len(coeffs) // 2, mode="edge"),
+                        coeffs, mode="valid")
+        return _pack(y[::factor][:len(src) // factor].tolist())
+    except Exception:  # noqa: BLE001
+        return _pack([_interp(src, i * factor, cutoff=0.92 / factor)
+                      for i in range(len(src) // factor)])
+
+
+def apply_gain_db(pcm: bytes, gain_db=3.0, ceiling=30000) -> bytes:
+    """Fixed presence gain with soft-knee limiting. TTS replies land
+    at -17..-19dBFS RMS (reply-out-k1cylc-*, 2026-12-28 samples),
+    quiet next to greetings (-15.4dBFS); +3dB with tanh soft-clip
+    above the knee lifts level without hard clipping peaks."""
+    import math
+    if not pcm or gain_db == 0:
+        return pcm
+    g = 10 ** (gain_db / 20.0)
+    knee = ceiling * 0.75
     out = []
-    for i in range(0, len(src) - factor + 1, factor):
-        out.append(sum(src[i:i + factor]) / factor)
+    for v in _samples(pcm):
+        x = v * g
+        ax = abs(x)
+        if ax > knee:
+            x = math.copysign(
+                knee + (ceiling - knee) * math.tanh(
+                    (ax - knee) / (ceiling - knee)), x)
+        out.append(x)
     return _pack(out)
 
 
