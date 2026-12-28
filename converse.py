@@ -966,23 +966,26 @@ class Call:
             else:
                 noise_floor = 0.98 * noise_floor + 0.02 * level
                 pre_roll.append(packet)
-            if speech_at and voiced_frames >= 300:
-                # 6s segment cap (incremental STT): emit while he is
-                # still speaking so the segment transcribes in
-                # parallel behind his speech. A 40s utterance must
-                # NEVER be transcribed serially after it ends (live
-                # 2026-12-28: 75s STT, empty call). Continuation
-                # keeps vad_speaking set so collect_combined waits
-                # and recombines segments into one turn; if speech
-                # actually stopped, the silence endpoint below
-                # clears it within SILENCE_END.
+            if speech_at and voiced_frames >= 125:
+                # 2.5s streaming segment cap (2026-12-28 on-the-go
+                # STT): emit while he is still speaking so decode
+                # starts ~2.5s into speech, not after he stops.
+                # Whisper decode cost is ~fixed per chunk (30s
+                # encoder window), so smaller chunks mainly buy
+                # earlier partials; 2.5s balances that against
+                # mid-word cuts. Retain 0.4s overlap audio at the
+                # head of the next segment so the cut word is
+                # re-heard; SegmentStt dedupes the repeated words.
+                # Continuation keeps vad_speaking set so
+                # collect_combined recombines into one turn.
                 self._emit(buffer, speech_at, last_voice or now,
                            voiced_frames, buffer_frames)
-                buffer = bytearray()
-                buffer_frames = 0
+                overlap = bytes(buffer[-20 * self.FRAME:])
+                buffer = bytearray(overlap)
+                buffer_frames = len(overlap) // self.FRAME
                 voiced_frames = 0
                 continuation = True
-                speech_at = now
+                speech_at = now - 0.4
                 last_voice = now
 
     def _emit(self, buffer, speech_at, last_voice,
