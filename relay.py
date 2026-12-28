@@ -131,6 +131,11 @@ def put_file(path, content: bytes, message):
         if get_status == 200 and get_data.get("sha"):
             body["sha"] = get_data["sha"]
         status, data = gh("PUT", path, body)
+    if status not in (200, 201):
+        # Silent fallback-write failure hid the out-xb47m7 status/
+        # transcript 404s (GITHUB_TOKEN contents:read). Log it.
+        print(f"put_file {path} failed status={status}",
+              file=sys.stderr, flush=True)
     return status, data
 
 
@@ -170,6 +175,7 @@ class RelayBus:
 
     def __init__(self, session, key=None):
         self.session = session
+        self._mqtt_client_id = f"corry-runner-{session}-{uuid.uuid4().hex[:8]}"
         self.key = key
         self.mqtt = None
         self.replies = {}            # turn -> wav bytes or None (ping)
@@ -202,13 +208,13 @@ class RelayBus:
             self._monitor.start()
 
     def _monitor_loop(self):
-        from mqtt_relay import MqttRelay, topic
+        from mqtt_relay import MqttRelay, topic, unique_client_id
         backoff = 1.0
         while not self._stop.is_set():
             mqtt = None
             try:
                 mqtt = MqttRelay(
-                    client_id=f"corry-runner-{self.session}",
+                    client_id=getattr(self, "_mqtt_client_id", None) or unique_client_id("corry-runner", self.session),
                     clean_session=False).connect()
                 if self._stop.is_set():
                     # close() raced the connect: never subscribe
