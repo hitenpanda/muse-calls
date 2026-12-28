@@ -899,18 +899,40 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
     return turn
 
 
+def _dedupe_overlap(prev_text, next_text, max_words=8):
+    """Drop repeated prefix of next_text duplicating prev tail
+    (2.5s streaming segments retain 0.4s overlap audio)."""
+    def norm(w):
+        return w.strip(".,!?;:").lower()
+    prev, nxt = prev_text.split(), next_text.split()
+    best = 0
+    for k in range(1, min(max_words, len(prev), len(nxt)) + 1):
+        if [norm(w) for w in prev[-k:]] == [norm(w) for w in nxt[:k]]:
+            best = k
+    return " ".join(nxt[best:])
+
+
+def _join_segments(texts):
+    joined = ""
+    for t in texts:
+        t = _dedupe_overlap(joined, t.strip()) if joined else t.strip()
+        if t:
+            joined = (joined + " " + t).strip()
+    return joined
+
+
 class SegmentStt:
     """Incremental/chunked STT (live lesson 2026-12-28: a 40-50s
     combined utterance took 75s to transcribe serially after speech
-    end — empty call). VAD emits ~7s segments while he speaks; each
+    end — empty call). VAD emits 2.5s streaming segments while he speaks; each
     transcribes in a 2-worker pool behind his speech; a partial
     transcript is published as soon as segment text exists
-    (throttled 8s) so Corry can start thinking; the final turn joins
+    (every segment, no throttle) so Corry can start thinking; the final turn joins
     segment results, so only the last segment's STT is on the
     critical path after speech end."""
 
     def __init__(self, transcribe_fn, bus_getter, max_workers=2,
-                 partial_interval=8.0):
+                 partial_interval=0.0):
         from concurrent.futures import ThreadPoolExecutor
         self._transcribe = transcribe_fn
         self._bus_getter = bus_getter  # fn() -> (bus, mode, caller)
@@ -973,8 +995,7 @@ class SegmentStt:
         if now - self._partial_state["last_publish"] \
                 < self._partial_interval:
             return
-        joined = " ".join(t.strip() for t, _l, _e in ordered
-                          if t.strip())
+        joined = _join_segments([t for t, _l, _e in ordered])
         if not joined:
             return
         self._partial_state["last_publish"] = now
@@ -1013,7 +1034,7 @@ class SegmentStt:
             if speech_end - speech_at > longest:
                 longest = speech_end - speech_at
                 language = lang
-        return " ".join(texts), language
+        return _join_segments(texts), language
 
 
 class StatusWriter:
@@ -1116,6 +1137,22 @@ def main():
             stt_holder["model"] = WhisperModel(
                 stt_model_name, device="cpu", compute_type="int8",
                 cpu_threads=2, num_workers=2)  # parallel segment decode
+            # Fast streaming tier (2026-12-28 on-the-go STT): base
+            # decodes ~3x faster than small at near-fixed cost per
+            # chunk (measured VM: base 2.4-3.0s vs small 6.7-8.0s
+            # for 2-8.5s Hinglish chunks). Streaming segments use
+            # base so partials/final land fast; small rescues
+            # empty/low-confidence segments only.
+            fast_name = os.environ.get("STT_FAST_MODEL", "base")
+            if fast_name != stt_model_name:
+                try:
+                    stt_holder["fast"] = WhisperModel(
+                        fast_name, device="cpu", compute_type="int8",
+                        cpu_threads=2, num_workers=2)
+                    log_timing("stt_fast_loaded", model=fast_name)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"fast STT load failed, using main: "
+                          f"{type(exc).__name__}", file=sys.stderr)
             # Warm up: first real decode must not pay lazy-init.
             try:
                 import numpy as np
@@ -1191,7 +1228,25 @@ def main():
     # segment STT needs it to resample 48k opus utterances to 16k).
     call_rate = [8000]
 
+    def _decode(model, audio):
+        segments, _info = model.transcribe(
+            audio, beam_size=1, condition_on_previous_text=False,
+            language=stt_language, without_timestamps=True,
+            temperature=0.0)
+        parts, logprobs = [], []
+        for seg in segments:
+            parts.append(seg.text.strip())
+            if getattr(seg, "avg_logprob", None) is not None:
+                logprobs.append(seg.avg_logprob)
+        text = " ".join(p for p in parts if p).strip()
+        conf = min(logprobs) if logprobs else None
+        return text, conf
+
     def transcribe(pcm):
+        """Streaming segment decode: fast (base) tier first, small
+        rescue only when base returns empty or very low confidence
+        (avg_logprob < -1.2) so accuracy-critical garble still gets
+        the bigger model without taxing every chunk."""
         import numpy as np
         stt_thread.join(timeout=60)
         if "model" not in stt_holder:
@@ -1205,11 +1260,14 @@ def main():
             audio = np.interp(
                 np.linspace(0, len(audio) - 1, n_out),
                 np.arange(len(audio)), audio).astype(np.float32)
-        segments, _info = stt_holder["model"].transcribe(
-            audio, beam_size=1, condition_on_previous_text=False,
-            language=stt_language, without_timestamps=True,
-            temperature=0.0)
-        text = " ".join(s.text.strip() for s in segments).strip()
+        fast = stt_holder.get("fast")
+        if fast is not None:
+            text, conf = _decode(fast, audio)
+            if text and (conf is None or conf >= -1.2):
+                return text, guess_language(text)
+            log_timing("stt_rescue_small", chars=len(text),
+                       conf=round(conf, 2) if conf is not None else -9)
+        text, _conf = _decode(stt_holder["model"], audio)
         return text, guess_language(text)
 
     # Incremental segment STT (see SegmentStt): ~7s VAD segments
