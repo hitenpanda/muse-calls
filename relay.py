@@ -42,6 +42,7 @@ import urllib.request
 import uuid
 
 import mqtt_crypto
+import stt_backend
 from converse import (OPUS_AVAILABLE, Call, build_sdp, choose_codec,
                       guess_language, parse_sdp_audio, wav_to_pcm)
 from sip_client import (ConnectionClosed, SipClient, _caller_hash,
@@ -1377,7 +1378,9 @@ def main():
         print("STT_LANGUAGE=hi ignored: hi decode is ~10x slower; "
               "forcing en (Roman Hinglish)", file=sys.stderr)
         stt_language = "en"
+    stt_backend_name = stt_backend.select_backend()
     log_timing("config", stt_model=stt_model_name,
+               stt_backend=stt_backend_name,
                stt_language=stt_language,
                opus_available=int(OPUS_AVAILABLE),
                mode=args.mode, wait_s=args.wait_seconds,
@@ -1424,6 +1427,31 @@ def main():
                 pass
             log_timing("stt_model_loaded", load_s=time.time() - started,
                        model=stt_model_name)
+            # Opt-in Parakeet backend (STT_BACKEND=parakeet, bench
+            # STT-BENCH.md): final <1s on runner, accuracy ~base.
+            # Default stays whisper; any failure here leaves
+            # stt_holder without "parakeet" and transcribe() falls
+            # back to whisper, logged TIMING stt_backend=.
+            if stt_backend_name == "parakeet":
+                # Own thread: 488MB first download must never block
+                # whisper readiness or the first segment.
+                def load_parakeet():
+                    try:
+                        started = time.time()
+                        stt_holder["parakeet"] = \
+                            stt_backend.ParakeetTranscriber().load()
+                        log_timing("stt_backend",
+                                   backend="parakeet_loaded",
+                                   load_s=time.time() - started)
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"parakeet STT load failed, whisper "
+                              f"only: {type(exc).__name__}",
+                              file=sys.stderr, flush=True)
+                        log_timing("stt_backend",
+                                   backend="whisper_fallback",
+                                   error=type(exc).__name__)
+                threading.Thread(target=load_parakeet,
+                                 daemon=True).start()
         except Exception as exc:  # noqa: BLE001 - audit A13
             stt_holder["error"] = f"{type(exc).__name__}: {exc}"
             print(f"STT load failed: {stt_holder['error']}",
@@ -1503,11 +1531,25 @@ def main():
         conf = min(logprobs) if logprobs else None
         return text, conf
 
+    def _transcribe_whisper(audio):
+        fast = stt_holder.get("fast")
+        if fast is not None:
+            text, conf = _decode(fast, audio)
+            if text and (conf is None or conf >= -1.2):
+                return text, guess_language(text)
+            log_timing("stt_rescue_small", chars=len(text),
+                       conf=round(conf, 2) if conf is not None else -9)
+        text, _conf = _decode(stt_holder["model"], audio)
+        return text, guess_language(text)
+
+    _fallback_transcriber = [None]
+
     def transcribe(pcm):
-        """Streaming segment decode: fast (base) tier first, small
-        rescue only when base returns empty or very low confidence
-        (avg_logprob < -1.2) so accuracy-critical garble still gets
-        the bigger model without taxing every chunk."""
+        """Streaming segment decode. Default whisper: fast (base)
+        tier first, small rescue only when base returns empty or
+        very low confidence (avg_logprob < -1.2). With
+        STT_BACKEND=parakeet, segments decode on Parakeet and any
+        failure falls back to whisper (TIMING stt_backend=)."""
         import numpy as np
         stt_thread.join(timeout=60)
         if "model" not in stt_holder:
@@ -1521,15 +1563,15 @@ def main():
             audio = np.interp(
                 np.linspace(0, len(audio) - 1, n_out),
                 np.arange(len(audio)), audio).astype(np.float32)
-        fast = stt_holder.get("fast")
-        if fast is not None:
-            text, conf = _decode(fast, audio)
-            if text and (conf is None or conf >= -1.2):
-                return text, guess_language(text)
-            log_timing("stt_rescue_small", chars=len(text),
-                       conf=round(conf, 2) if conf is not None else -9)
-        text, _conf = _decode(stt_holder["model"], audio)
-        return text, guess_language(text)
+        if stt_backend_name == "parakeet":
+            if _fallback_transcriber[0] is None:
+                _fallback_transcriber[0] = \
+                    stt_backend.FallbackTranscriber(
+                        lambda: stt_holder.get("parakeet"),
+                        _transcribe_whisper, log_timing)
+            return _fallback_transcriber[0].transcribe_audio(
+                audio, guess_language)
+        return _transcribe_whisper(audio)
 
     # Incremental segment STT (see SegmentStt): ~7s VAD segments
     # transcribe in parallel while he speaks, partials publish
