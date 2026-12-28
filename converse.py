@@ -230,6 +230,8 @@ class Call:
         self._play_owner = 0
         self._flushed_owners = set()
         self._send_lock = threading.Lock()
+        self._idle = threading.Event()
+        self._idle.set()
         self.vad_speaking = threading.Event()  # in utterance, not emitted
         self.on_utterance = None  # fn(pcm, start, end): segment STT hook
         self._rtp_seq = None
@@ -287,6 +289,10 @@ class Call:
     def _trigger_interrupt(self):
         self._interrupt_gen += 1
         self._interrupt.set()
+        # Clear echo gate immediately so the interrupting utterance's
+        # next frames aren't dropped or trigger a second interrupt.
+        self._speaking_until = 0.0
+        self.speaking.clear()
         self._flush_out()
         if self.on_interrupt is not None:
             try:
@@ -856,9 +862,11 @@ class Call:
                     chunk = (chunk + b"\x00" * frame)[:frame]
             if not is_silence:
                 self.speaking.set()
+                self._idle.clear()
                 self._speaking_until = time.time() + 0.04
             else:
                 self.speaking.clear()
+                self._idle.set()
             try:
                 if self.codec == "opus":
                     payload = self._encoder.encode(chunk)
@@ -876,6 +884,7 @@ class Call:
                 print(f"RTP sender error: {type(exc).__name__}: {exc}; "
                       "ending call", file=sys.stderr, flush=True)
                 self.ended.set()
+                self._idle.set()
                 if done is not None:
                     done.set()
                 return
@@ -894,8 +903,9 @@ class Call:
         speech_at = None
         last_voice = None
         voiced_frames = 0     # sample-count duration (audit B3):
-        continuation = False  # segment after a 7s cap emit
+        continuation = False  # segment after a 2.5s cap emit
         buffer_frames = 0     # wall-clock breaks under backlog
+        trailing_silence_frames = 0
         noise_floor = 120.0
         loud_run = []  # packets while speaking, for barge-in
         while not self.stop.is_set():
@@ -913,6 +923,7 @@ class Call:
                         buffer = bytearray(b"".join(loud_run))
                         buffer_frames = len(loud_run)
                         voiced_frames = len(loud_run)
+                        trailing_silence_frames = 0
                         speech_at = now - 0.3
                         last_voice = now
                         self.vad_speaking.set()
@@ -928,9 +939,10 @@ class Call:
                         and now - last_voice > self.SILENCE_END:
                     self._emit(buffer, speech_at, last_voice,
                                voiced_frames, buffer_frames,
-                               min_speech=0.05 if continuation else None)
+                               min_speech=0.05 if continuation else None,
+                               trailing_silence_frames=trailing_silence_frames)
                     buffer, speech_at, last_voice = bytearray(), None, None
-                    voiced_frames = buffer_frames = 0
+                    voiced_frames = buffer_frames = trailing_silence_frames = 0
                     continuation = False
                     self.vad_speaking.clear()
                 continue
@@ -944,21 +956,25 @@ class Call:
                     buffer = bytearray(b"".join(pre_roll))
                     buffer_frames = len(pre_roll)
                     voiced_frames = 0
+                    trailing_silence_frames = 0
                     speech_at = now
                     self.vad_speaking.set()
                 buffer.extend(packet)
                 buffer_frames += 1
                 voiced_frames += 1
+                trailing_silence_frames = 0
                 last_voice = now
             elif speech_at is not None:
                 buffer.extend(packet)
                 buffer_frames += 1
+                trailing_silence_frames += 1
                 if now - last_voice > self.SILENCE_END:
                     self._emit(buffer, speech_at, last_voice,
                                voiced_frames, buffer_frames,
-                               min_speech=0.05 if continuation else None)
+                               min_speech=0.05 if continuation else None,
+                               trailing_silence_frames=trailing_silence_frames)
                     buffer, speech_at, last_voice = bytearray(), None, None
-                    voiced_frames = buffer_frames = 0
+                    voiced_frames = buffer_frames = trailing_silence_frames = 0
                     continuation = False
                     self.vad_speaking.clear()
                 # else: still in utterance; vad_speaking stays set so
@@ -979,30 +995,34 @@ class Call:
                 # Continuation keeps vad_speaking set so
                 # collect_combined recombines into one turn.
                 self._emit(buffer, speech_at, last_voice or now,
-                           voiced_frames, buffer_frames)
+                           voiced_frames, buffer_frames,
+                           trailing_silence_frames=trailing_silence_frames)
                 overlap = bytes(buffer[-20 * self.FRAME:])
                 buffer = bytearray(overlap)
                 buffer_frames = len(overlap) // self.FRAME
                 voiced_frames = 0
+                trailing_silence_frames = 0
                 continuation = True
                 speech_at = now - 0.4
                 last_voice = now
 
     def _emit(self, buffer, speech_at, last_voice,
-              voiced_frames=None, buffer_frames=None, min_speech=None):
+              voiced_frames=None, buffer_frames=None, min_speech=None,
+              trailing_silence_frames=None):
         # Duration from sample count when available (backlog-proof);
         # wall-clock only as fallback for direct callers.
         voiced_s = (voiced_frames * 0.02 if voiced_frames is not None
                     else last_voice - speech_at)
         if buffer and voiced_s >= (min_speech or self.MIN_SPEECH):
-            # Trim endpoint silence to a 0.15s tail: less STT audio,
-            # less hallucination surface. Buffer = 0.4s pre-roll +
-            # speech + SILENCE_END tail, all 20ms frames.
+            # Trim only actual trailing silence to a 0.16s tail:
+            # mid-sentence pauses must never trim speech off the end.
             frame_bytes = self.FRAME
-            if buffer_frames:
-                keep_frames = min(buffer_frames,
-                                  20 + voiced_frames + 8)
-                # trailing silence frames actually in buffer:
+            if buffer_frames and trailing_silence_frames is not None:
+                drop = max(0, trailing_silence_frames - 8)
+                keep_frames = max(1, buffer_frames - drop)
+                pcm = bytes(buffer[:keep_frames * frame_bytes])
+            elif buffer_frames:
+                keep_frames = min(buffer_frames, 20 + voiced_frames + 8)
                 trailing = buffer_frames - 20 - voiced_frames
                 if trailing > 8:
                     keep_frames = buffer_frames - (trailing - 8)
@@ -1010,14 +1030,17 @@ class Call:
             else:
                 keep_s = 0.4 + voiced_s + 0.15
                 pcm = bytes(buffer[:int(keep_s * getattr(self, "sample_rate", 8000) * 2)])
-            # (pcm, speech_start, speech_end, emitted_at) for timing logs
-            self._utterances.put(
-                (pcm, speech_at, last_voice, time.time()))
+            # Submit STT hook BEFORE queueing utterance so serve()
+            # cannot wake up and call join() before on_segment()
+            # registers the future (which caused double decode).
             if self.on_utterance is not None:
                 try:
                     self.on_utterance(pcm, speech_at, last_voice)
                 except Exception:  # noqa: BLE001 - STT hook must not kill VAD
                     pass
+            # (pcm, speech_start, speech_end, emitted_at) for timing logs
+            self._utterances.put(
+                (pcm, speech_at, last_voice, time.time()))
 
     def _flush_out(self, except_owner=None):
         flushed = []
@@ -1035,6 +1058,8 @@ class Call:
                 done.set()
         for item in flushed:
             self._out.put(item)
+        if not flushed:
+            self._idle.set()
 
     # -- public ----------------------------------------------------------
     def send_pcm(self, pcm: bytes, preempt=True):
@@ -1058,6 +1083,7 @@ class Call:
             owner = self._play_owner
             if preempt:
                 self._flush_out()  # reply cuts remaining filler now
+            self._idle.clear()
             frames = [pcm[i:i + self.FRAME]
                       for i in range(0, len(pcm), self.FRAME)] or [b""]
             for i, chunk in enumerate(frames):
@@ -1079,12 +1105,19 @@ class Call:
             return "flushed"
         return "played"
 
-    def queue_pcm(self, pcm: bytes):
-        """Enqueue PCM for playback without blocking (chunked reply).
-        Input must be at self.sample_rate."""
+    def queue_pcm(self, pcm: bytes, expected_gen=None, cancel_event=None):
+        """Enqueue PCM for playback without blocking (chunked reply or
+        hold music). Input must be at self.sample_rate. Returns False
+        if dropped atomically due to barge-in (expected_gen mismatch)
+        or cancellation (cancel_event set)."""
         if not self._started:
             self.start_recorder()
         with self._send_lock:
+            if expected_gen is not None and self._interrupt_gen != expected_gen:
+                return False
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            self._idle.clear()
             self._play_owner += 1
             owner = self._play_owner
             for i in range(0, len(pcm), self.FRAME):
@@ -1092,6 +1125,16 @@ class Call:
                 if len(chunk) < self.FRAME:
                     chunk += b"\x00" * (self.FRAME - len(chunk))
                 self._out.put((chunk, None, owner))
+        return True
+
+    def wait_playback_idle(self, timeout=10.0):
+        """Wait until all queued outbound audio finishes playing."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self._idle.is_set() or self.stop.is_set() or self.ended.is_set():
+                return True
+            self._idle.wait(timeout=min(0.05, max(0.0, deadline - time.time())))
+        return self._idle.is_set()
 
     def flush_playback(self):
         """Drop queued-but-unplayed audio (e.g. filler) so a reply

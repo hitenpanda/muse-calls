@@ -190,6 +190,8 @@ class RelayBus:
         self.chunk_interrupted_turn = None
         self.next_turn_hint = 1
         self.on_chunk_pcm = None     # fn(pcm, turn, first, rate)
+        self.active_hold_stop = None
+        self._chunk_lock = threading.RLock()
 
     def start(self):
         if self._monitor is None:
@@ -299,23 +301,48 @@ class RelayBus:
         data = self._decode(payload)
         if data is None or self.chunks is None:
             return
-        if data.get("end_call"):
-            turn = data.get("turn")
-            if isinstance(turn, int):
-                with self._lock:
-                    self.reply_flags[turn] = {"end_call": True}
-        blocks = self.chunks.feed(data)
-        for block in blocks:
-            first = self.chunk_turn_played != data["turn"]
-            self.chunk_turn_played = data["turn"]
+        turn = data.get("turn")
+        if data.get("end_call") and isinstance(turn, int):
+            with self._lock:
+                self.reply_flags[turn] = {"end_call": True}
+        events = []
+        with self._chunk_lock:
+            blocks = self.chunks.feed(data)
+            rate = self.chunks.rate
+            complete = self.chunks.complete
+            for block in blocks:
+                first = self.chunk_turn_played != turn
+                self.chunk_turn_played = turn
+                events.append((block, first, rate))
+        for block, first, rate in events:
             if self.on_chunk_pcm is not None:
-                self.on_chunk_pcm(block, data["turn"], first,
-                                  self.chunks.rate)
-        if blocks or self.chunks.complete:
-            log_timing("reply_chunk", turn=data.get("turn"),
+                self.on_chunk_pcm(block, turn, first, rate)
+        if events or complete:
+            log_timing("reply_chunk", turn=turn,
                        seq=data.get("seq"),
-                       complete=int(self.chunks.complete))
+                       complete=int(complete))
             self.reply_event.set()
+
+    def chunk_expect_turn(self, turn):
+        with self._chunk_lock:
+            if self.chunks is not None:
+                self.chunks.expect_turn(turn)
+
+    def chunk_status(self, turn):
+        """(played_any_for_turn, complete_for_turn, rate) atomically."""
+        with self._chunk_lock:
+            if self.chunks is None:
+                return False, False, 24000
+            matched = self.chunk_turn_played == turn
+            return (bool(matched and self.chunks.played_any),
+                    bool(matched and self.chunks.complete),
+                    self.chunks.rate)
+
+    def chunk_flush_with_holes(self):
+        with self._chunk_lock:
+            if self.chunks is None:
+                return [], 24000
+            return self.chunks.flush_with_holes(), self.chunks.rate
 
     def _publish(self, direction, payload, second_copy=True):
         def _post():
@@ -333,7 +360,7 @@ class RelayBus:
                     # never reaches late subscribers here anyway).
                     mqtt.publish_json(topic(self.session, direction),
                                       wire, retain=False, wait_ack=True)
-                    if direction == "up" and payload.get("turn"):
+                    if direction == "up" and payload.get("turn") is not None:
                         log_timing("transcript_published",
                                    turn=payload.get("turn"))
                     if second_copy:
@@ -560,13 +587,44 @@ def collect_combined(call, first, deadline, grace_seconds=6.0,
     return items
 
 
+def _scale_pcm16(pcm: bytes, gain: float, fade_in_samples: int = 0) -> bytes:
+    """Scale s16le mono PCM safely with optional linear fade-in.
+
+    Uses numpy when installed (fast on 48kHz music loops) and falls
+    back cleanly to stdlib array.array on minimal runtimes.
+    """
+    n_bytes = len(pcm) // 2 * 2
+    if not n_bytes:
+        return b""
+    try:
+        import numpy as np
+        arr = np.frombuffer(pcm[:n_bytes], dtype=np.int16).astype(np.float32)
+        arr *= gain
+        if fade_in_samples > 0 and len(arr):
+            k = min(fade_in_samples, len(arr))
+            arr[:k] *= np.linspace(0.0, 1.0, k, dtype=np.float32)
+        return np.clip(arr, -32768, 32767).astype(np.int16).tobytes()
+    except ImportError:
+        import array as _array
+        samples = _array.array("h")
+        samples.frombytes(pcm[:n_bytes])
+        fade_n = min(fade_in_samples, len(samples)) if fade_in_samples > 0 else 0
+        for i in range(len(samples)):
+            scale = gain * (i / fade_n) if i < fade_n else gain
+            v = int(samples[i] * scale)
+            samples[i] = -32768 if v < -32768 else (32767 if v > 32767 else v)
+        return samples.tobytes()
+
+
 def serve(call, bus, session, deadline, transcribe, play_pcm,
           play_filler, put_file_fn=put_file, get_file_fn=get_file,
           reply_wait=REPLY_WAIT_SECONDS, transcribe_items=None,
           flush_playback=None, queue_pcm=None, mode="hiten",
           caller_uri="", greeting_variant=0, sample_rate=8000,
           play_wav_file=None, play_hold=None,
-          hold_after=8.0):
+          hold_after=8.0, request_greeting=False,
+          call_direction="inbound", live_signoff=False,
+          wait_playback_idle=None, filler_on_stt=True):
     """Turn loop, factored out of main() for simulation testing.
 
     transcribe(pcm_bytes) -> (text, language)
@@ -575,8 +633,15 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
         falls back to transcribe(joined pcm) when None.
     play_pcm(pcm_bytes) -> status str ("played"/"interrupted"/...)
         or None for legacy fakes (treated as played).
-    play_filler() -> instant ack/filler while STT+agent run.
-    play_wav_file(path) -> play a pre-rendered WAV (sign-off).
+    play_filler() -> instant ack/filler while STT+agent run (None to
+        disable pre-recorded fillers completely).
+    play_wav_file(path) -> play a pre-rendered WAV (screening only).
+    request_greeting: emit a live greeting turn (turn=1, type=greeting)
+        on connect without blocking listening (replaces pre-recorded
+        greetings so Corry greets in her own live voice/mind).
+    live_signoff: on goodbye, wait for Corry's live closing reply
+        (capped at 10s for plain goodbye) instead of playing any
+        pre-recorded signoff-*.wav.
     mode: "hiten" (normal relay + goodbye hang-up) or "screening"
         (stranger; agent runs screening.py, end_call flag closes).
     Returns number of turns answered-or-attempted.
@@ -586,6 +651,39 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
     pending_reply_turn = None  # late reply worth playing next loop
     pending_since = 0.0
     last_signoff_idx = None
+    greeting_active = False
+    greeting_poll_until = 0.0
+    greeting_next_poll = 0.0
+    greeting_turn = 1
+
+    def _chunk_expect(t):
+        if hasattr(bus, "chunk_expect_turn"):
+            bus.chunk_expect_turn(t)
+        elif getattr(bus, "chunks", None) is not None:
+            bus.chunks.expect_turn(t)
+
+    def _chunk_status(t):
+        if hasattr(bus, "chunk_status"):
+            return bus.chunk_status(t)
+        ch = getattr(bus, "chunks", None)
+        if ch is None:
+            return False, False, 24000
+        matched = getattr(bus, "chunk_turn_played", None) == t
+        return (bool(matched and getattr(ch, "played_any", False)),
+                bool(matched and getattr(ch, "complete", False)),
+                getattr(ch, "rate", 24000))
+
+    def _chunk_flush_holes():
+        if hasattr(bus, "chunk_flush_with_holes"):
+            return bus.chunk_flush_with_holes()
+        ch = getattr(bus, "chunks", None)
+        if ch is None:
+            return [], 24000
+        return ch.flush_with_holes(), getattr(ch, "rate", 24000)
+
+    def _wait_idle():
+        if wait_playback_idle is not None:
+            wait_playback_idle(timeout=10.0)
 
     def play_signoff(language):
         nonlocal last_signoff_idx
@@ -604,6 +702,59 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                   file=sys.stderr)
         return signoff
 
+    def try_play_greeting():
+        """Non-blocking poll for Corry's live turn=1 greeting."""
+        nonlocal greeting_active, greeting_next_poll
+        if not greeting_active:
+            return
+        ch_played, ch_complete, _ = _chunk_status(greeting_turn)
+        if ch_complete:
+            greeting_active = False
+            return
+        if ch_played:
+            return  # currently streaming live greeting
+        found, wav = bus.take_reply(greeting_turn)
+        if found and wav:
+            try:
+                log_timing("reply_playback_start", turn=greeting_turn,
+                           via="mqtt", greeting=1)
+                if flush_playback is not None:
+                    flush_playback()
+                play_pcm(wav_to_pcm(wav, sample_rate))
+            except Exception as exc:  # noqa: BLE001
+                print(f"Live greeting playback failed: "
+                      f"{type(exc).__name__}", file=sys.stderr)
+            greeting_active = False
+            return
+        now = time.time()
+        if now >= greeting_poll_until:
+            greeting_active = False
+            return
+        if found or now >= greeting_next_poll:
+            try:
+                data = get_file_fn(
+                    f"relay/{session}/reply-{greeting_turn}.wav")
+            except Exception as exc:  # noqa: BLE001
+                print(f"GitHub greeting poll failed: "
+                      f"{type(exc).__name__}", file=sys.stderr)
+                data = None
+            if data:
+                ch_p, ch_c, _ = _chunk_status(greeting_turn)
+                if not ch_p and not ch_c:
+                    try:
+                        log_timing("reply_playback_start",
+                                   turn=greeting_turn,
+                                   via="github", greeting=1)
+                        if flush_playback is not None:
+                            flush_playback()
+                        play_pcm(wav_to_pcm(data, sample_rate))
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"GitHub greeting decode failed: "
+                              f"{type(exc).__name__}", file=sys.stderr)
+                greeting_active = False
+                return
+            greeting_next_poll = now + (0.4 if found else 1.5)
+
     def try_play_pending():
         """Play a late reply if the call is alive and he is not
         mid-sentence; returns True when resolved (played/dropped)."""
@@ -614,8 +765,9 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
             print("Dropping stale pending reply", file=sys.stderr)
             pending_reply_turn = None
             return True
-        if call.vad_speaking.is_set() or call.queued_utterances() \
-                if hasattr(call, "queued_utterances") else False:
+        if call.vad_speaking.is_set() or (
+                call.queued_utterances()
+                if hasattr(call, "queued_utterances") else False):
             return False  # he is speaking; do not talk over him
         found, wav = bus.take_reply(pending_reply_turn)
         if found and wav:
@@ -636,16 +788,46 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
             return True
         return False
 
+    if request_greeting and mode == "hiten" and not call.ended.is_set():
+        # Emit greeting as turn=1 so both watch_listener.py and
+        # watch_turn.py <session> 1 wake immediately with zero
+        # watcher changes. Never block listening if he speaks first.
+        turn = 1
+        greeting_turn = 1
+        greeting_active = True
+        greeting_poll_until = time.time() + 12.0
+        greeting_next_poll = time.time() + 1.5
+        _chunk_expect(turn)
+        g_payload = {
+            "turn": turn, "type": "greeting",
+            "text": "[CALL_CONNECTED] Greet Hiten briefly in your own voice.",
+            "language": "en", "mode": mode,
+            "direction": call_direction,
+            "caller_uri": caller_uri,
+            "publish_ts": time.time(),
+        }
+        log_timing("greeting_requested", turn=turn, direction=call_direction)
+        bus.publish_transcript(g_payload)
+        threading.Thread(
+            target=put_file_fn,
+            args=(f"relay/{session}/user-{turn}.txt",
+                  json.dumps(g_payload, ensure_ascii=False).encode(),
+                  f"relay greeting turn {turn}"),
+            daemon=True).start()
+
     while time.time() < deadline and not call.ended.is_set():
+        try_play_greeting()
         try_play_pending()
-        # Wait for the next utterance in short slices so a late reply
-        # arriving meanwhile still gets played promptly.
+        # Wait for the next utterance in short slices so a live
+        # greeting or late reply plays promptly as soon as it arrives.
         first = None
         while time.time() < deadline and not call.ended.is_set():
+            slice_s = 0.1 if greeting_active else 2.0
             first = call.next_utterance_meta(
-                None, min(deadline, time.time() + 2))
+                None, min(deadline, time.time() + slice_s))
             if first is not None:
                 break
+            try_play_greeting()
             try_play_pending()
         if first is None:
             break
@@ -653,13 +835,17 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
             print("Utterance arrived after BYE; not processing",
                   file=sys.stderr)
             break
+        greeting_active = False
         items = collect_combined(call, first, deadline)
         if call.ended.is_set():
             print("Call ended while collecting utterances; "
                   "not processing", file=sys.stderr)
             break
-        # Filler/ack once per combined turn, while STT runs.
-        threading.Thread(target=play_filler, daemon=True).start()
+        # Immediate STT-start filler only when filler_on_stt=True
+        # (screening); Hiten gets one pre-hold filler at ~5s if still
+        # waiting before hold music starts at 8s.
+        if play_filler is not None and filler_on_stt:
+            threading.Thread(target=play_filler, daemon=True).start()
         gap = b"\x00" * int(sample_rate * 0.3) * 2  # 0.3s gaps
         pcm = gap.join(item[0] for item in items)
         speech_end = items[-1][2]
@@ -681,6 +867,8 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
         if not text:
             continue
         turn += 1
+        # A new spoken turn supersedes any interrupted/stale reply.
+        pending_reply_turn = None
         gb = detect_goodbye(text, language) if mode == "hiten" else None
         payload = {"turn": turn, "text": text, "language": language,
                    "mode": mode, "caller_uri": caller_uri,
@@ -696,8 +884,7 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                    utterances=len(items),
                    speech_end_to_stt_done_s=stt_done - speech_end,
                    stt_s=stt_done - stt_started)
-        if getattr(bus, "chunks", None) is not None:
-            bus.chunks.expect_turn(turn)
+        _chunk_expect(turn)
         bus.publish_transcript(payload)
         threading.Thread(
             target=put_file_fn,
@@ -705,10 +892,10 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                   json.dumps(payload, ensure_ascii=False).encode(),
                   f"relay user turn {turn}"),
             daemon=True).start()
-        if gb is not None and gb.is_goodbye and not gb.has_task:
-            # Plain goodbye: sign-off + BYE from our side. Transcript
-            # already published so the agent posts it to chat and
-            # summarises; no reply is expected or waited for.
+        if gb is not None and gb.is_goodbye and not gb.has_task \
+                and not live_signoff:
+            # Legacy path (screening / callers with live_signoff=False):
+            # pre-rendered sign-off + BYE immediately.
             if flush_playback is not None:
                 flush_playback()  # cut filler
             play_signoff(gb.language)
@@ -716,29 +903,35 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
             log_timing("goodbye_end", turn=turn)
             return turn
         # Wait for Corry's reply: MQTT chunks/WAV first, GitHub
-        # fallback poll. Cap 30s, abort instantly on BYE.
-        reply_deadline = min(deadline, time.time() + reply_wait)
+        # fallback poll. Cap 30s (10s for plain live goodbye), abort
+        # instantly on BYE.
+        wait_cap = min(reply_wait, 10.0) if (
+            gb is not None and gb.is_goodbye
+            and not gb.has_task and live_signoff) else reply_wait
+        reply_deadline = min(deadline, time.time() + wait_cap)
         played = False
         end_after_reply = bool(gb is not None and gb.is_goodbye)
         next_poll = time.time() + 1.5
         chunk_gap_since = None
         wait_started = time.time()
         extra_fillers = 0
-        # Filler/ack covers 0-8s (max-5s pause rule): one more ack
-        # ~5s after speech end if no reply audio yet.
+        # Filler/ack only when play_filler is enabled.
         next_filler_at = speech_end + 5
-        # Hold state: announcement+music ONLY for genuinely long
-        # work — no reply audio started by hold_after (8s) after
-        # SPEECH END (live bug 2026-12-28: 4s from wait-start fired
-        # on every normal reply, and the reply flushed the ~6.7s
-        # announcement before music ever started). Agent --hold
-        # only extends the wait; it never starts hold early.
+        # Hold state: music ONLY for genuinely long work — no reply
+        # audio started by hold_after (8s) after speech end, never
+        # on a goodbye turn. Agent --hold only extends the wait; it
+        # never starts hold early.
         hold_at = speech_end + hold_after
         hold_stop = threading.Event()
         hold_thread = [None]
         hold_started = [False]
+        hold_deadline_extended = [False]
+        if hasattr(bus, "active_hold_stop"):
+            bus.active_hold_stop = hold_stop
+
         def start_hold():
-            if hold_started[0] or play_hold is None or mode != "hiten":
+            if hold_started[0] or play_hold is None or mode != "hiten" \
+                    or end_after_reply:
                 return
             hold_started[0] = True
             log_timing("hold_announce", turn=turn,
@@ -747,68 +940,83 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                 target=lambda: play_hold(language, hold_stop),
                 daemon=True)
             hold_thread[0].start()
-        def stop_hold():
+
+        def stop_hold(flush=True):
+            if hasattr(bus, "active_hold_stop") \
+                    and bus.active_hold_stop is hold_stop:
+                bus.active_hold_stop = None
             if hold_started[0] and not hold_stop.is_set():
                 hold_stop.set()
                 log_timing("hold_stop", turn=turn)
-                if flush_playback is not None:
+                if flush and flush_playback is not None:
                     flush_playback()  # cut music/announcement now
+
         while time.time() < reply_deadline and not call.ended.is_set():
-            if hold_started[0] and getattr(call, "vad_speaking", None) is not None \
+            if hold_started[0] \
+                    and getattr(call, "vad_speaking", None) is not None \
                     and call.vad_speaking.is_set():
                 # Caller speaks over hold music: stop, listen to him.
-                stop_hold()
+                stop_hold(flush=True)
                 log_timing("hold_barge_in", turn=turn)
                 break
-            if turn in getattr(bus, "hold_turns", set()):
-                # Agent flagged long work: extend wait, no early hold.
-                reply_deadline = min(deadline, time.time() + 300)
-            _ch = getattr(bus, "chunks", None)
-            _reply_started = (
-                turn in getattr(bus, "replies", {})
-                or (_ch is not None
-                    and getattr(_ch, "played_any", False)
-                    and getattr(bus, "chunk_turn_played", None) == turn))
+            if turn in getattr(bus, "hold_turns", set()) \
+                    and not hold_deadline_extended[0]:
+                # Agent flagged long work: extend wait once (real 300s
+                # cap, never sliding forward forever).
+                hold_deadline_extended[0] = True
+                reply_deadline = min(deadline, max(reply_deadline,
+                                                   wait_started + 300))
+            ch_played, ch_complete, ch_rate = _chunk_status(turn)
+            _reply_started = (turn in getattr(bus, "replies", {}) or ch_played)
+            # Follow-up speech arrived during wait before any reply
+            # started: break immediately and answer it instead of
+            # stalling behind a stale reply.
+            if not _reply_started and not end_after_reply \
+                    and hasattr(call, "queued_utterances") \
+                    and call.queued_utterances() > 0:
+                stop_hold(flush=True)
+                log_timing("wait_preempted_by_speech", turn=turn)
+                break
             if not hold_started[0] and play_hold is not None \
-                    and mode == "hiten" and not _reply_started \
-                    and time.time() >= hold_at:
+                    and mode == "hiten" and not end_after_reply \
+                    and not _reply_started and time.time() >= hold_at:
                 start_hold()
-                reply_deadline = min(deadline, time.time() + 300)
-            chunks = getattr(bus, "chunks", None)
-            if hold_started[0] and chunks is not None \
-                    and getattr(chunks, "played_any", False) \
-                    and getattr(bus, "chunk_turn_played", None) == turn:
-                stop_hold()  # reply streaming: music off now
-            if chunks is not None and chunks.complete \
-                    and getattr(bus, "chunk_turn_played", None) == turn:
+                if not hold_deadline_extended[0]:
+                    hold_deadline_extended[0] = True
+                    reply_deadline = min(deadline, max(reply_deadline,
+                                                       wait_started + 300))
+            if hold_started[0] and ch_played:
+                # Streaming reply already flushed & queued chunk 0 on
+                # the MQTT thread; stop music without flushing chunk 0!
+                stop_hold(flush=False)
+            if ch_complete:
                 if getattr(bus, "chunk_interrupted_turn", None) == turn:
                     # Barge-in flushed the chunk playback: fall back
                     # to the full WAV instead of claiming delivery.
                     bus.chunk_interrupted_turn = None
                 else:
-                    played = True  # streamed chunks already played
+                    played = True  # streamed chunks enqueued
                     break
-            if chunks is not None and chunks.played_any \
-                    and getattr(bus, "chunk_turn_played", None) == turn \
-                    and not chunks.complete:
+            if ch_played and not ch_complete:
                 # Playback started but final chunk has a hole: after
                 # 1.5s flush what we have rather than stalling.
                 if chunk_gap_since is None:
                     chunk_gap_since = time.time()
                 elif time.time() - chunk_gap_since > 1.5 \
                         and queue_pcm is not None:
-                    for block in chunks.flush_with_holes():
-                        queue_pcm(block, chunks.rate)
+                    blocks, hole_rate = _chunk_flush_holes()
+                    for block in blocks:
+                        queue_pcm(block, hole_rate)
                     played = True
                     break
             found, wav = bus.take_reply(turn)
             if found and wav:
-                if getattr(bus, "chunk_turn_played", None) == turn \
-                        and chunks is not None and chunks.complete:
+                _, ch_c_now, _ = _chunk_status(turn)
+                if ch_c_now:
                     played = True  # chunks beat the WAV; ignore dup
                     break
                 try:
-                    stop_hold()
+                    stop_hold(flush=True)
                     log_timing("reply_playback_start", turn=turn,
                                via="mqtt")
                     if flush_playback is not None:
@@ -816,10 +1024,9 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                     status = play_pcm(wav_to_pcm(wav, sample_rate))
                     if status in ("interrupted", "flushed"):
                         # Barge-in during reply: NOT played. Keep it
-                        # pending for replay, never claim delivery.
+                        # pending for replay unless a new turn arrives.
                         pending_reply_turn = turn
                         pending_since = time.time()
-                        # Re-store for try_play_pending.
                         if hasattr(bus, "replies"):
                             bus.replies[turn] = wav
                     else:
@@ -837,11 +1044,14 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                           f"{type(exc).__name__}", file=sys.stderr)
                     data = None
                 if data:
-                    if getattr(bus, "chunk_turn_played", None) == turn \
-                            and chunks is not None and chunks.complete:
+                    _, ch_c_now, _ = _chunk_status(turn)
+                    if ch_c_now:
                         played = True
                         break
                     try:
+                        # Stop hold thread BEFORE starting playback so
+                        # it cannot queue music frames after the reply.
+                        stop_hold(flush=False)
                         log_timing("reply_playback_start", turn=turn,
                                    via="github")
                         if flush_playback is not None:
@@ -859,11 +1069,14 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                               f"{type(exc).__name__}", file=sys.stderr)
                     break
                 next_poll = time.time() + (0.4 if found else 1.5)
-            # Long wait: varied acknowledgement at most once per
-            # ~12s, never a filler loop (live lesson: 5 min of
-            # fillers = empty call). preempt=False in play_filler
-            # means it can never cut a reply that just started.
-            if time.time() >= next_filler_at and extra_fillers < 2 \
+            # Long wait: varied acknowledgement at most once before
+            # hold music (or up to 2 when filler_on_stt=True), never on
+            # goodbye turns or after reply audio started.
+            max_wait_fillers = 2 if filler_on_stt else 1
+            if play_filler is not None and not _reply_started \
+                    and not end_after_reply \
+                    and time.time() >= next_filler_at \
+                    and extra_fillers < max_wait_fillers \
                     and not hold_started[0] \
                     and not call.ended.is_set():
                 extra_fillers += 1
@@ -872,18 +1085,20 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                                  daemon=True).start()
             bus.reply_event.wait(timeout=0.1)
             bus.reply_event.clear()
-        stop_hold()
+        stop_hold(flush=False)
         # end_call flag from the agent's reply (screening close, or
-        # goodbye+task acknowledgement): hang up after playback.
+        # goodbye+task acknowledgement): hang up after playback drains.
         if hasattr(bus, "pop_end_call") and bus.pop_end_call(turn):
             end_after_reply = True
         if end_after_reply and not call.ended.is_set():
-            if not played and pending_reply_turn != turn:
-                # He said bye (or screening closed) and no reply
-                # arrived in time: sign-off and end anyway — never
-                # hold the call open.
-                if mode == "hiten":
-                    play_signoff(gb.language if gb else language)
+            if played:
+                # Streamed chunks return as soon as enqueued; wait for
+                # audio to finish playing before sending BYE.
+                _wait_idle()
+            elif pending_reply_turn != turn and not live_signoff \
+                    and mode == "hiten":
+                # Legacy fallback only when live_signoff is disabled.
+                play_signoff(gb.language if gb else language)
             call._bye = True
             log_timing("end_call", turn=turn, played=int(played))
             return turn
@@ -891,6 +1106,10 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
             if call.ended.is_set():
                 print("Reply wait aborted: call ended", file=sys.stderr)
                 break
+            # Only queue as late-pending if no follow-up speech cut wait.
+            if hasattr(call, "queued_utterances") \
+                    and call.queued_utterances() > 0:
+                continue
             print(f"No reply within {reply_wait}s for turn {turn}; "
                   "moving on (late reply will still play)",
                   file=sys.stderr, flush=True)
@@ -933,25 +1152,38 @@ class SegmentStt:
 
     def __init__(self, transcribe_fn, bus_getter, max_workers=2,
                  partial_interval=0.0):
+        from collections import deque
         from concurrent.futures import ThreadPoolExecutor
         self._transcribe = transcribe_fn
         self._bus_getter = bus_getter  # fn() -> (bus, mode, caller)
         self._pool = ThreadPoolExecutor(max_workers=max_workers)
-        self._futures = {}
-        self._texts = {}
-        self._order = []        # speech_at in submission order
+        self._next_seg_id = 0
+        self._by_speech_at = {}  # speech_at -> deque[seg_id]
+        self._futures = {}       # seg_id -> Future
+        self._texts = {}         # seg_id -> (text, lang, speech_end)
+        self._seg_meta = {}      # seg_id -> (bus, mode, caller, turn_hint)
+        self._order = []         # seg_id in submission order
+        self._finalized_max_seg = -1
         self._partial_seq = 0
         self._degraded = False
         self._lock = threading.Lock()
         self._partial_interval = partial_interval
         self._partial_state = {"last_publish": 0.0, "turn": None}
         self.partials_published = []  # (ts, turn, chars) for tests/logs
+        self._deque = deque
 
     def on_segment(self, pcm, speech_at, speech_end):
+        bus, mode, caller_uri = self._bus_getter()
+        turn_hint = getattr(bus, "next_turn_hint", 1) if bus is not None else 1
         with self._lock:
             pending = sum(1 for f in self._futures.values()
                           if not f.done())
-            self._order.append(speech_at)
+            seg_id = self._next_seg_id
+            self._next_seg_id += 1
+            self._order.append(seg_id)
+            self._by_speech_at.setdefault(speech_at, self._deque()).append(
+                seg_id)
+            self._seg_meta[seg_id] = (bus, mode, caller_uri, turn_hint)
         if pending > 4 and not self._degraded:
             # Backlog degradation: never drop audio; capped decode
             # config already bounds per-segment cost. (Base-model
@@ -964,50 +1196,61 @@ class SegmentStt:
             log_timing("stt_degraded_off", pending=pending)
         future = self._pool.submit(self._transcribe, pcm)
         with self._lock:
-            self._futures[speech_at] = future
+            self._futures[seg_id] = future
         future.add_done_callback(
-            lambda fut: self._done(fut, speech_at, speech_end))
+            lambda fut: self._done(fut, seg_id, speech_end))
 
-    def _done(self, fut, speech_at, speech_end):
+    def _done(self, fut, seg_id, speech_end):
         try:
             text, lang = fut.result()
         except Exception:  # noqa: BLE001
             return
+        if not text.strip():
+            with self._lock:
+                self._texts[seg_id] = (text, lang, speech_end)
+            return
         with self._lock:
-            self._texts[speech_at] = (text, lang, speech_end)
-            # Contiguous prefix only: a later segment finishing
-            # first must not publish a partial missing earlier
-            # speech (partial ordering, INCREMENTAL-STT.md 6B.2).
+            self._texts[seg_id] = (text, lang, speech_end)
+            meta = self._seg_meta.get(seg_id)
+            if meta is None:
+                return
+            bus, mode, caller_uri, turn_hint = meta
+            if bus is None or seg_id <= self._finalized_max_seg:
+                return
+            # Contiguous prefix only for this turn: a later segment
+            # finishing first must not publish a partial missing
+            # earlier speech (partial ordering, INCREMENTAL-STT 6B.2).
             ordered = []
             for key in self._order:
+                km = self._seg_meta.get(key)
+                if km is None or km[3] != turn_hint:
+                    continue
                 if key not in self._texts:
                     break
                 ordered.append(self._texts[key])
-        if not text.strip():
-            return
-        bus, mode, caller_uri = self._bus_getter()
-        if bus is None:
-            return
-        now = time.time()
-        turn_hint = getattr(bus, "next_turn_hint", 1)
-        if self._partial_state["turn"] != turn_hint:
-            self._partial_state.update(turn=turn_hint, last_publish=0.0)
-        if now - self._partial_state["last_publish"] \
-                < self._partial_interval:
-            return
-        joined = _join_segments([t for t, _l, _e in ordered])
-        if not joined:
-            return
-        self._partial_state["last_publish"] = now
-        self.partials_published.append((now, turn_hint, len(joined)))
+            if not ordered:
+                return
+            now = time.time()
+            if self._partial_state["turn"] != turn_hint:
+                self._partial_state.update(turn=turn_hint, last_publish=0.0)
+            if now - self._partial_state["last_publish"] \
+                    < self._partial_interval:
+                return
+            joined = _join_segments([t for t, _l, _e in ordered])
+            if not joined:
+                return
+            self._partial_state["last_publish"] = now
+            self._partial_seq += 1
+            partial_seq = self._partial_seq
+            self.partials_published.append((now, turn_hint, len(joined)))
+            degraded = self._degraded
         log_timing("partial_transcript", turn=turn_hint,
                    chars=len(joined), segments=len(ordered))
-        self._partial_seq += 1
         bus.publish_partial({
             "turn": turn_hint, "text": joined,
             "text_so_far": joined,
-            "partial_seq": self._partial_seq,
-            "is_final": False, "degraded": self._degraded,
+            "partial_seq": partial_seq,
+            "is_final": False, "degraded": degraded,
             "language": ordered[-1][1], "partial": True,
             "mode": mode, "caller_uri": caller_uri,
             "speech_end_ts": speech_end, "publish_ts": now})
@@ -1017,10 +1260,20 @@ class SegmentStt:
         texts, language, longest = [], "en", -1
         for pcm, speech_at, speech_end, _emitted in items:
             with self._lock:
-                future = self._futures.pop(speech_at, None)
-                self._texts.pop(speech_at, None)
-                if speech_at in self._order:
-                    self._order.remove(speech_at)
+                q = self._by_speech_at.get(speech_at)
+                seg_id = q.popleft() if q else None
+                if q is not None and not q:
+                    del self._by_speech_at[speech_at]
+                future = self._futures.pop(seg_id, None) \
+                    if seg_id is not None else None
+                meta = self._seg_meta.pop(seg_id, None) \
+                    if seg_id is not None else None
+                if seg_id is not None:
+                    self._texts.pop(seg_id, None)
+                    if seg_id in self._order:
+                        self._order.remove(seg_id)
+                    if seg_id > self._finalized_max_seg:
+                        self._finalized_max_seg = seg_id
             if future is not None:
                 try:
                     text, lang = future.result(timeout=20)
@@ -1153,12 +1406,20 @@ def main():
                 except Exception as exc:  # noqa: BLE001
                     print(f"fast STT load failed, using main: "
                           f"{type(exc).__name__}", file=sys.stderr)
-            # Warm up: first real decode must not pay lazy-init.
+            # Warm up BOTH models so the first live streaming segment
+            # (base) and any rescue (small) never pay lazy-init.
             try:
                 import numpy as np
-                list(stt_holder["model"].transcribe(
-                    np.zeros(16000, dtype=np.float32), beam_size=1,
-                    language="en")[0])
+                zeros = np.zeros(16000, dtype=np.float32)
+                for key in ("model", "fast"):
+                    m = stt_holder.get(key)
+                    if m is not None:
+                        list(m.transcribe(
+                            zeros, beam_size=1, language="en",
+                            without_timestamps=True, temperature=0.0,
+                            condition_on_previous_text=False)[0])
+                        if key == "fast":
+                            log_timing("stt_fast_warmed", model=fast_name)
             except Exception:  # noqa: BLE001
                 pass
             log_timing("stt_model_loaded", load_s=time.time() - started,
@@ -1327,7 +1588,8 @@ def main():
         return None
 
     def run_call(call, session, bus, mode="hiten", caller_uri="",
-                 greeting_variant=0, custom_greeting=None):
+                 greeting_variant=0, custom_greeting=None,
+                 call_direction="inbound"):
         """Greeting + turn loop for one connected call."""
         active.update(call=call, bus=bus, session=session, mode=mode,
                       caller_uri=caller_uri)
@@ -1342,6 +1604,8 @@ def main():
         threading.Thread(target=watch_ended, daemon=True).start()
         set_status(session, "in-call", bus)
         call.on_utterance = on_segment
+
+        chunk_turn_gen = {}
 
         def on_interrupt(gen):
             # Barge-in flushed chunk playback: serve must fall back
@@ -1364,23 +1628,37 @@ def main():
 
         def on_chunk_pcm(pcm, turn, first, rate):
             # Streaming chunks are 24k PCM: resample to 48k on opus
-            # calls (clarity), 8k on G.711.
+            # calls (clarity), 8k on G.711. On chunk 0, stop any active
+            # hold music BEFORE flushing playback once so chunk 0 is
+            # never wiped by serve()'s stop_hold(). Track interrupt gen
+            # so post-barge-in chunks are dropped atomically.
+            from sip_client import _resample_pcm
             if first:
-                call.flush_playback()  # cut filler, reply starts now
+                hs = getattr(bus, "active_hold_stop", None)
+                if hs is not None and not hs.is_set():
+                    hs.set()
+                    log_timing("hold_stop", turn=turn, via="chunk")
+                call.flush_playback()
+                chunk_turn_gen[turn] = call._interrupt_gen
                 log_timing("reply_playback_start", turn=turn,
                            via="chunk", chunk_rate=rate)
-            from sip_client import _resample_pcm
-            call.queue_pcm(_resample_pcm(pcm, rate, call.sample_rate))
+            gen = chunk_turn_gen.get(turn)
+            ok = call.queue_pcm(_resample_pcm(pcm, rate, call.sample_rate),
+                                expected_gen=gen)
+            if not ok:
+                bus.chunk_interrupted_turn = turn
         bus.on_chunk_pcm = on_chunk_pcm
 
         def queue_pcm(pcm, rate=24000):
             from sip_client import _resample_pcm
             call.queue_pcm(_resample_pcm(pcm, rate, call.sample_rate))
 
-        # Greeting: screening strangers get the pre-rendered
-        # screening greeting instantly (no STT/model in the path);
-        # trigger calls play the custom briefing/alert greeting;
-        # Hiten gets a rotating greeting, never the same twice.
+        # Greeting:
+        # - screening (on hold): existing pre-rendered greeting.
+        # - custom_greeting: dynamically generated by Corry for this
+        #   trigger call (briefing/sheet alert).
+        # - hiten normal call: NO pre-recorded greeting; serve() emits
+        #   a live greeting turn (turn=1) so Corry greets live.
         if mode == "screening":
             play_wav_file(f"screen-greet-en-{greeting_variant + 1}.wav")
         elif custom_greeting:
@@ -1390,63 +1668,83 @@ def main():
             except Exception as exc:  # noqa: BLE001
                 print(f"custom greeting play failed: "
                       f"{type(exc).__name__}", file=sys.stderr)
-                play_wav_file(pick("greeting-[1-6].wav",
-                                   args.greeting_wav))
-        else:
-            play_wav_file(pick("greeting-[1-6].wav", args.greeting_wav))
         last_filler = [None]
 
-        def play_filler():
-            if mode == "screening":
-                last_filler[0] = pick("screen-ack-en-[1-3].wav",
-                                      "screen-ack-en-1.wav",
-                                      exclude=last_filler[0])
-            else:
-                last_filler[0] = pick("filler-[1-6].wav", "filler.wav",
-                                      exclude=last_filler[0])
+        def play_screening_ack():
+            last_filler[0] = pick("screen-ack-en-[1-3].wav",
+                                  "screen-ack-en-1.wav",
+                                  exclude=last_filler[0])
             play_wav_file(last_filler[0], preempt=False)
 
+        def play_wait_filler():
+            last_filler[0] = pick("filler-[1-6].wav", "filler.wav",
+                                  exclude=last_filler[0])
+            play_wav_file(last_filler[0], preempt=False)
+
+        play_filler = (play_screening_ack if mode == "screening"
+                       else play_wait_filler)
+
+        # Preload + pre-scale hold music in background so zero CPU/IO
+        # stall occurs at the 8s mark. Only music is pre-recorded (no
+        # hold voice announcements or check-ins).
+        hold_music_cache = {}
+        if mode == "hiten":
+            def _preload_hold_music():
+                fade_samples = int(call.sample_rate * 0.4)
+                for idx in (1, 2, 3):
+                    path = asset_variant(f"hold-music-{idx}-8k.wav",
+                                         call.sample_rate)
+                    try:
+                        with open(path, "rb") as f:
+                            raw = wav_to_pcm(f.read(), call.sample_rate)
+                        hold_music_cache[idx] = _scale_pcm16(
+                            raw, 0.35, fade_in_samples=fade_samples)
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"hold music preload {idx} failed: "
+                              f"{type(exc).__name__}", file=sys.stderr)
+            threading.Thread(target=_preload_hold_music, daemon=True).start()
+
         hold_variant = [random.randint(1, 3)]
+
         def play_hold(language, stop_event):
-            """Max-5s-pause rule: announce once (rotating variant,
-            his language), then soothing music loop with a soft
-            check-in every ~60s, until stop_event (reply/barge-in).
-            Music is paced into the queue ~0.5s ahead so flush cuts
-            it instantly; announcement pre-empts filler."""
-            lang = "hi" if language == "hi" else "en"
-            v = hold_variant[0]
-            hold_variant[0] = v % 3 + 1
-            play_wav_file(f"hold-announce-{lang}-{v}-8k.wav")
+            """Music-only hold for genuinely long waits (>8s after
+            speech end). No pre-recorded voice announcements or
+            check-ins. Smooth 0.4s fade-in at 0.35x volume, paced
+            ~0.5s ahead and gated by cancel_event=stop_event so
+            replies/barge-in cut it atomically."""
             if stop_event.is_set() or call.ended.is_set():
                 return
+            v = hold_variant[0]
+            hold_variant[0] = v % 3 + 1
+            music = hold_music_cache.get(v)
+            if music is None:
+                music_path = asset_variant(f"hold-music-{v}-8k.wav",
+                                           call.sample_rate)
+                try:
+                    with open(music_path, "rb") as f:
+                        raw = wav_to_pcm(f.read(), call.sample_rate)
+                    music = _scale_pcm16(
+                        raw, 0.35,
+                        fade_in_samples=int(call.sample_rate * 0.4))
+                    hold_music_cache[v] = music
+                except Exception as exc:  # noqa: BLE001
+                    print(f"hold music load failed: {type(exc).__name__}",
+                          file=sys.stderr)
+                    return
             log_timing("hold_music_start", variant=v)
-            music_path = asset_variant(f"hold-music-{v}-8k.wav",
-                                       call.sample_rate)
-            try:
-                with open(music_path, "rb") as f:
-                    music = wav_to_pcm(f.read(), call.sample_rate)
-            except Exception as exc:  # noqa: BLE001
-                print(f"hold music load failed: {type(exc).__name__}",
-                      file=sys.stderr)
-                return
-            # Low volume under speech level (was full RMS ~4100).
-            import array as _array
-            _samples = _array.array("h")
-            _samples.frombytes(music[:len(music) // 2 * 2])
-            for _i in range(len(_samples)):
-                _samples[_i] = int(_samples[_i] * 0.35)
-            music = _samples.tobytes()
             frame = call.FRAME
             music_frames = 0
-            music_since = time.time()
-            checkin = 1
             while not stop_event.is_set() and not call.ended.is_set():
                 for i in range(0, len(music), frame):
                     if stop_event.is_set() or call.ended.is_set():
                         log_timing("hold_music_end",
                                    frames=music_frames)
                         return
-                    call.queue_pcm(music[i:i + frame])
+                    if not call.queue_pcm(music[i:i + frame],
+                                          cancel_event=stop_event):
+                        log_timing("hold_music_end",
+                                   frames=music_frames)
+                        return
                     music_frames += 1
                     if music_frames % 250 == 0:
                         log_timing("hold_music_frames",
@@ -1454,14 +1752,6 @@ def main():
                     # Pace: one 20ms frame per ~18ms keeps ~0.5s
                     # queued max; flush stays instant.
                     time.sleep(0.018)
-                    if time.time() - music_since > 60:
-                        music_since = time.time()
-                        log_timing("hold_checkin", n=checkin)
-                        play_wav_file(
-                            f"hold-checkin-{lang}-{checkin}-8k.wav",
-                            preempt=False)
-                        checkin = checkin % 2 + 1
-                        break
 
         # STT load failure: end cleanly with status, never loop
         # silence until the deadline (audit A13).
@@ -1489,7 +1779,13 @@ def main():
                           greeting_variant=greeting_variant,
                           sample_rate=call.sample_rate,
                           play_wav_file=play_wav_file,
-                          play_hold=play_hold)
+                          play_hold=play_hold,
+                          request_greeting=(mode == "hiten"
+                                            and not custom_greeting),
+                          call_direction=call_direction,
+                          live_signoff=(mode == "hiten"),
+                          wait_playback_idle=call.wait_playback_idle,
+                          filler_on_stt=(mode == "screening"))
         finally:
             # Always BYE on exit (goodbye, screening close, max
             # seconds, error) unless he already hung up (audit A14).
@@ -1532,7 +1828,8 @@ def main():
                               "attempts": attempts}))
             return 2
         turns, duration = run_call(
-            call, session, bus, custom_greeting=custom_greeting)
+            call, session, bus, custom_greeting=custom_greeting,
+            call_direction="outbound")
         flush_status()
         bus.close()
         print(json.dumps({"answered": True, "turns": turns,
@@ -1652,7 +1949,8 @@ def main():
             call, session, bus,
             mode="screening" if screening_mode else "hiten",
             caller_uri=caller_uri,
-            greeting_variant=greeting_variant)
+            greeting_variant=greeting_variant,
+            call_direction="inbound")
         total_turns += turns
         flush_status()
         bus.close()
