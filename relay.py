@@ -207,6 +207,36 @@ class RotationBag:
 
 
 
+def ensure_pip_packages_visible():
+    """Make background-`pip install`ed packages importable.
+
+    Root cause out-lvrfly + out-slvjib (2026-12-28): the workflow
+    backgrounds pip so the phone rings sooner; pip installs into
+    the USER site-packages dir (~/.local/lib/pythonX.Y/
+    site-packages), which did not exist when relay.py started, so
+    site.py never put it on sys.path. importlib.invalidate_caches()
+    alone cannot fix a MISSING sys.path entry -- every import of
+    faster_whisper/numpy raised ModuleNotFoundError forever while
+    pip reported exit=0, greeting worked, and every utterance
+    decoded 0 chars. Add every site-packages dir pip could have
+    used, then invalidate finder caches."""
+    import importlib
+    import site
+    candidates = []
+    try:
+        candidates.append(site.getusersitepackages())
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        candidates.extend(site.getsitepackages())
+    except Exception:  # noqa: BLE001
+        pass
+    for path in candidates:
+        if path and path not in sys.path:
+            sys.path.insert(0, path)
+    importlib.invalidate_caches()
+
+
 def log_timing(stage, turn=None, **fields):
     parts = [f"TIMING {stage}"]
     if turn is not None:
@@ -1720,10 +1750,13 @@ class SegmentStt:
                     # load (pip+model download on fallback runner).
                     # Discarding here loses his speech permanently
                     # (out-lvrfly class); a late transcript beats none.
-                    text, lang = future.result(timeout=90)
+                    text, lang = future.result(timeout=150)
                 except Exception as exc:  # noqa: BLE001
+                    # Detail, not just type: "ModuleNotFoundError"
+                    # with no module name cost two live calls.
                     log_timing("stt_join_error",
-                               error=type(exc).__name__)
+                               error=type(exc).__name__,
+                               detail=str(exc).replace(" ", "_")[:80])
                     # Retry once synchronously: STT load may have
                     # succeeded since the tentative failed.
                     try:
@@ -1732,7 +1765,9 @@ class SegmentStt:
                                    chars=len(text.strip()))
                     except Exception as exc2:  # noqa: BLE001
                         log_timing("stt_join_retry_failed",
-                                   error=type(exc2).__name__)
+                                   error=type(exc2).__name__,
+                                   detail=str(exc2).replace(
+                                       " ", "_")[:80])
                         text, lang = "", language
             else:
                 text, lang = self._transcribe(pcm)
@@ -1872,11 +1907,13 @@ def main():
             # greeting fine, every utterance 0 chars, silence.
             # Invalidate caches and retry the import until pip's
             # install is actually visible.
-            import importlib
             WhisperModel = None
             import_deadline = time.time() + 120
             while True:
-                importlib.invalidate_caches()
+                # NOT invalidate_caches alone: pip's user
+                # site-packages may be missing from sys.path
+                # entirely (see ensure_pip_packages_visible).
+                ensure_pip_packages_visible()
                 try:
                     from faster_whisper import WhisperModel
                     break
@@ -2079,11 +2116,17 @@ def main():
         very low confidence (avg_logprob < -1.2). With
         STT_BACKEND=parakeet, segments decode on Parakeet and any
         failure falls back to whisper (TIMING stt_backend=)."""
-        import importlib
-        importlib.invalidate_caches()  # numpy may be pip-installed late too
-        import numpy as np
+        # Wait for STT-ready BEFORE importing numpy: tentative
+        # decode fires ~0.3s after speech, possibly before the
+        # background pip install lands; importing numpy first
+        # raised ModuleNotFoundError instantly and the utterance
+        # was lost even though STT came alive seconds later
+        # (out-slvjib class). Waiting here makes early speech
+        # queue behind the load instead of dying.
         if not stt_ready.is_set():
             stt_ready.wait(timeout=120)
+        ensure_pip_packages_visible()
+        import numpy as np
         if "model" not in stt_holder and "fast" not in stt_holder:
             raise RuntimeError(
                 f"STT unavailable: {stt_holder.get('error', 'timeout')}")
