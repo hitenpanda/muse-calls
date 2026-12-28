@@ -11,7 +11,7 @@ MQTT payloads are end-to-end encrypted + HMAC-authenticated
 turn numbers and lengths only — never transcript/reply text, caller
 URIs or session ids (public runner logs are public, audit A2).
 
-Inbound routing: Hiten (sip:hit3n@sip.linphone.org) gets the normal
+Inbound routing: Hiten (allowlisted SIP URI, see screening.py) gets the normal
 relay; anyone else gets call screening (screening.py state machine
 run by the agent, mode/caller in the transcript payload).
 Goodbye: Hiten saying bye ends the call from Corry's side with a
