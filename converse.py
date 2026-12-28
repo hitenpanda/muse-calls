@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 import wave
+from envutil import env_int
 
 from sip_client import (ConnectionClosed, SipClient, _caller_hash,
                         g711_to_pcm16, load_config, log_sip,
@@ -1192,8 +1193,8 @@ class Call:
                     noise_floor = 0.98 * noise_floor + 0.02 * level
                 pre_roll.append(packet)
             try:
-                seg_frames = min(250, max(75, int(
-                    os.environ.get("STT_SEGMENT_FRAMES", "125"))))
+                seg_frames = min(250, max(75, env_int(
+                    "STT_SEGMENT_FRAMES", 125)))
             except ValueError:
                 seg_frames = 125
             if speech_at and voiced_frames >= seg_frames:
