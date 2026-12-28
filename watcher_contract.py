@@ -132,12 +132,21 @@ def annotate_payload(payload, session=None, received_ts=None):
     if is_greeting(payload):
         payload["greeting"] = True
         payload["do_not_post_as_transcript"] = True
-        payload["watcher_note"] = (
-            "CALL_CONNECTED greeting turn: Hiten did NOT say this; "
-            "never post as 'You said'. Start watcher for turn+1 "
-            "FIRST, then greet briefly (1 short sentence, his "
-            "language) as this turn. If a newer turn has already "
-            "arrived, skip the greeting and answer that instead.")
+        if payload.get("auto_greeted"):
+            payload["watcher_note"] = (
+                "CALL_CONNECTED: live greeting ALREADY auto-sent "
+                "by watcher at pickup (unique line, live TTS, "
+                "nothing pre-recorded). Do NOT greet again. Start "
+                "watcher for turn+1 immediately and wait for his "
+                "speech. Never post this as 'You said'.")
+        else:
+            payload["watcher_note"] = (
+                "CALL_CONNECTED greeting turn: Hiten did NOT say "
+                "this; never post as 'You said'. Start watcher "
+                "for turn+1 FIRST, then greet briefly (1 short "
+                "sentence, his language) as this turn. If a newer "
+                "turn has already arrived, skip the greeting and "
+                "answer that instead.")
     elif payload.get("partial"):
         payload["watcher_note"] = (
             "PARTIAL: he is still speaking; warm up / pre-draft "
