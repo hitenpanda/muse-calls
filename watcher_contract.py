@@ -25,7 +25,7 @@ The relay now emits, for Hiten calls with no custom greeting:
   session id is hashed, so the lines are safe in any log.
 
 Reply discipline itself lives in CALLME.md (1 short sentence,
-language match, Hittin/हितेन TTS spelling only, goodbye --end-call,
+language match, Hi-ten/हितेन TTS spelling only, goodbye --end-call,
 --hold semantics). This module enforces the machine-checkable parts:
 greeting classification, supersede, stale-reply abort, partial
 no-send, and replay suppression.
