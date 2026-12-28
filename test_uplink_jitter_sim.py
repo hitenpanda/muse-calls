@@ -4,7 +4,7 @@
 Runner log: jitter received=11760 late=11706 decoded=54 plc=11730.
 Playout PLC-advanced past the highest seq seen during DTX/silence,
 raced ahead of the sender, and every later real packet was dropped
-as "late" — Hiten's speech never reached VAD/STT, no transcript.
+as "late" — Owner's speech never reached VAD/STT, no transcript.
 
 Covers: DTX gap then speech decoded (not late), greeting turn ->
 user speech -> transcript published -> reply <5s (serve() fake call),
@@ -58,7 +58,7 @@ def test_seq_jump_resync():
     print("PASS seq_jump_resync", jb.stats)
 
 def test_client_ids_unique():
-    ids = {unique_client_id("corry-agent", "out-test") for _ in range(50)}
+    ids = {unique_client_id("muse-agent", "out-test") for _ in range(50)}
     assert len(ids) == 50
     print("PASS client_ids_unique")
 
@@ -82,7 +82,7 @@ def test_greeting_speech_transcript_reply():
         def drain_utterances_meta(self): return []
     t0 = time.time()
     relay.serve(FakeCall(), Bus(), "out-simtest", time.time() + 3,
-                transcribe=lambda pcm: ("hello corry", "en"), play_filler=None, filler_on_stt=False,
+                transcribe=lambda pcm: ("hello agent", "en"), play_filler=None, filler_on_stt=False,
                 put_file_fn=lambda *a: (201, {}),
                 get_file_fn=lambda p: None,
                 play_pcm=lambda pcm: "played",
