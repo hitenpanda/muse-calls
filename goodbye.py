@@ -1,45 +1,44 @@
 #!/usr/bin/env python3
-"""Goodbye detection + sign-off selection for Corry's relay calls.
+"""Goodbye detection + sign-off selection for relay calls.
 
-Hiten's rule (2026-12-27): when he says "bye" / "hanging up for now"
-(or Hindi/Hinglish equivalents), Corry ends the call from her side:
-play a short unique sign-off, send BYE, status ended. This module is
-pure logic (no SIP/network/TTS) so it is fully simulatable offline;
-see test_goodbye.py and PRONUNCIATION.md for the integration patches.
+Rule: when the owner says "bye" / "hanging up for now" (or
+Hindi/Hinglish equivalents), the agent ends the call from its
+side: play a short unique sign-off, send BYE, status ended. This
+module is pure logic (no SIP/network/TTS) so it is fully
+simulatable offline; see test_goodbye.py.
 
-Also owns the name-pronunciation rule: his name is "hi-ten"
-(हितेन, short i + ten — corrected by Hiten himself 2026-12-28;
-NOT "hit-in", NOT "hee-ten"/हीतेन).
-  - English TTS input:  write "Hi-ten"  (plain "Hiten" synthesises
-    inconsistently as "hit-in"/"hi-then"; "Hi-ten" = "hit-in", wrong.
-    "Hi-ten" round-trips as "Hi Ten", PRONUNCIATION.md)
-  - Hindi TTS input:    write "हितेन" in Devanagari, --language hi
-  - Chat / WhatsApp / logs: always normal spelling "Hiten".
-Use phoneticize_for_tts() on any reply text before synthesis.
+Also owns name pronunciation for TTS: OWNER_NAME is the normal
+spelling (chat/logs); OWNER_TTS_NAME / OWNER_TTS_NAME_HI are the
+spellings synthesis pronounces correctly, when they differ.
+Use phoneticize_for_tts() on reply text before synthesis.
 """
+import os
 import random
 import re
 from dataclasses import dataclass, field
 
 # ------------------------------------------------------------- pronunciation
-TTS_NAME_EN = "Hi-ten"     # synthesises as "hi-ten" (whisper round-trip)
-TTS_NAME_HI = "हितेन"       # Devanagari, use with --language hi
+OWNER_NAME = os.environ.get("OWNER_NAME", "").strip()
+TTS_NAME_EN = os.environ.get("OWNER_TTS_NAME", "").strip() or OWNER_NAME
+TTS_NAME_HI = (os.environ.get("OWNER_TTS_NAME_HI", "").strip()
+               or TTS_NAME_EN)
 
 
 def phoneticize_for_tts(text, language="en"):
-    """Rewrite the name in TTS input so it is spoken "hi-ten" (हितेन).
-
-    language: "hi" (Hindi/Hinglish rendered in Devanagari) -> हितेन;
-    anything else -> Hi-ten. Chat text must NOT go through this.
-    """
-    if not text:
+    """Rewrite the owner's name in TTS input to the spelling that
+    synthesises correctly (OWNER_TTS_NAME[_HI]). No-op when no
+    owner name / no distinct TTS spelling is configured. Chat
+    text must NOT go through this."""
+    if not text or not OWNER_NAME:
         return text
+    tts_name = TTS_NAME_HI if language == "hi" else TTS_NAME_EN
+    if not tts_name or tts_name == OWNER_NAME:
+        return text
+    name = re.escape(OWNER_NAME)
     if language == "hi":
-        text = re.sub(r"\bHiten(?:'s|’s)?\b", TTS_NAME_HI, text)
-        return text
-    text = re.sub(r"\bHiten(?:'s|’s)\b", TTS_NAME_EN + "'s", text)
-    text = re.sub(r"\bHiten\b", TTS_NAME_EN, text)
-    return text
+        return re.sub(rf"\b{name}(?:'s|’s)?\b", tts_name, text)
+    text = re.sub(rf"\b{name}(?:'s|’s)\b", tts_name + "'s", text)
+    return re.sub(rf"\b{name}\b", tts_name, text)
 
 
 # ------------------------------------------------------------------ detector
@@ -191,38 +190,57 @@ def detect_goodbye(text, language=None):
 
 # ----------------------------------------------------------------- sign-offs
 # Unique lines, never the same twice in a row (pick_signoff exclude=).
-# "tts" is what goes to synthesis (name phoneticised); "chat" is the
-# normal-spelling version for chat/WhatsApp. WAVs pre-rendered:
-# signoff-{en,hi}-1..6.wav (8k) + signoff48-{en,hi}-1..6.wav (48k).
+# "tts" is what goes to synthesis (name phoneticised via env);
+# "chat" is the normal-spelling version. {owner_tts}/{owner_chat}
+# render from OWNER_TTS_NAME[_HI]/OWNER_NAME; empty owner drops
+# cleanly. Pre-rendered signoff WAVs carry one voice/name pair --
+# forks regenerate or replace them (SETUP.md).
 SIGNOFFS = {
     "en": [
-        {"tts": "Bye Hi-ten! Talk soon.", "chat": "Bye Hiten! Talk soon."},
-        {"tts": "Okay Hi-ten, hanging up. Take care!",
-         "chat": "Okay Hiten, hanging up. Take care!"},
-        {"tts": "Got it, bye for now Hi-ten.",
-         "chat": "Got it, bye for now Hiten."},
-        {"tts": "Alright Hi-ten, call me anytime. Bye!",
-         "chat": "Alright Hiten, call me anytime. Bye!"},
-        {"tts": "Done, ending the call. Bye Hi-ten!",
-         "chat": "Done, ending the call. Bye Hiten!"},
-        {"tts": "Sure thing. Bye Hi-ten, see you soon!",
-         "chat": "Sure thing. Bye Hiten, see you soon!"},
+        {"tts": "Bye {owner_tts}! Talk soon.", "chat": "Bye {owner_chat}! Talk soon."},
+        {"tts": "Okay {owner_tts}, hanging up. Take care!",
+         "chat": "Okay {owner_chat}, hanging up. Take care!"},
+        {"tts": "Got it, bye for now {owner_tts}.",
+         "chat": "Got it, bye for now {owner_chat}."},
+        {"tts": "Alright {owner_tts}, call me anytime. Bye!",
+         "chat": "Alright {owner_chat}, call me anytime. Bye!"},
+        {"tts": "Done, ending the call. Bye {owner_tts}!",
+         "chat": "Done, ending the call. Bye {owner_chat}!"},
+        {"tts": "Sure thing. Bye {owner_tts}, see you soon!",
+         "chat": "Sure thing. Bye {owner_chat}, see you soon!"},
     ],
-    "hi": [  # Devanagari TTS (--language hi), name हितेन
-        {"tts": "ठीक है हितेन, फोन रखती हूँ। बाय!",
-         "chat": "Theek hai Hiten, phone rakhti hoon. Bye!"},
-        {"tts": "चलो हितेन, बाद में बात करते हैं। बाय!",
-         "chat": "Chalo Hiten, baad mein baat karte hain. Bye!"},
-        {"tts": "समझ गई हितेन, कॉल खत्म करती हूँ। अलविदा!",
-         "chat": "Samajh gayi Hiten, call khatam karti hoon. Alvida!"},
-        {"tts": "ठीक है, रखती हूँ हितेन। अपना ध्यान रखना!",
-         "chat": "Theek hai, rakhti hoon Hiten. Apna dhyaan rakhna!"},
-        {"tts": "हो गया हितेन, बाय! ज़रूरत हो तो कॉल कर देना।",
-         "chat": "Ho gaya Hiten, bye! Zaroorat ho to call kar dena."},
-        {"tts": "चलो ठीक है हितेन, फिर बात होगी। बाय बाय!",
-         "chat": "Chalo theek hai Hiten, phir baat hogi. Bye bye!"},
+    "hi": [  # Devanagari TTS (--language hi)
+        {"tts": "ठीक है {owner_tts_hi}, फोन रखती हूँ। बाय!",
+         "chat": "Theek hai {owner_chat}, phone rakhti hoon. Bye!"},
+        {"tts": "चलो {owner_tts_hi}, बाद में बात करते हैं। बाय!",
+         "chat": "Chalo {owner_chat}, baad mein baat karte hain. Bye!"},
+        {"tts": "समझ गई {owner_tts_hi}, कॉल खत्म करती हूँ। अलविदा!",
+         "chat": "Samajh gayi {owner_chat}, call khatam karti hoon. Alvida!"},
+        {"tts": "ठीक है, रखती हूँ {owner_tts_hi}। अपना ध्यान रखना!",
+         "chat": "Theek hai, rakhti hoon {owner_chat}. Apna dhyaan rakhna!"},
+        {"tts": "हो गया {owner_tts_hi}, बाय! ज़रूरत हो तो कॉल कर देना।",
+         "chat": "Ho gaya {owner_chat}, bye! Zaroorat ho to call kar dena."},
+        {"tts": "चलो ठीक है {owner_tts_hi}, फिर बात होगी। बाय बाय!",
+         "chat": "Chalo theek hai {owner_chat}, phir baat hogi. Bye bye!"},
     ],
 }
+
+
+def _render_signoff(text, tts_name):
+    text = (text.replace("{owner_tts_hi}", TTS_NAME_HI)
+                .replace("{owner_tts}", tts_name)
+                .replace("{owner_chat}", OWNER_NAME))
+    text = re.sub(r"\s+([,.!?।])", r"\1", text)
+    text = re.sub(r",([.!?।])", r"\1", text)
+    text = re.sub(r"\s{2,}", " ", text).strip()
+    return text
+
+
+for _lang in SIGNOFFS:
+    for _line in SIGNOFFS[_lang]:
+        _line["tts"] = _render_signoff(
+            _line["tts"], TTS_NAME_HI if _lang == "hi" else TTS_NAME_EN)
+        _line["chat"] = _render_signoff(_line["chat"], OWNER_NAME)
 
 
 def pick_signoff(language="en", exclude=None, rng=None):
