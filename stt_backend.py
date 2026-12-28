@@ -24,13 +24,15 @@ import tarfile
 import threading
 import urllib.request
 from pathlib import Path
+from envutil import env_str
 
 MODEL_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/"
              "asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
              ".tar.bz2")
 MODEL_DIRNAME = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
-CACHE_DIR = Path(os.environ.get(
-    "STT_MODEL_CACHE", Path.home() / ".cache" / "muse-calls-stt"))
+CACHE_DIR = Path(env_str(
+    "STT_MODEL_CACHE",
+    str(Path.home() / ".cache" / "muse-calls-stt")))
 
 
 def select_backend(env=None):
