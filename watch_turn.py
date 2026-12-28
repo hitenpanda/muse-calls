@@ -36,7 +36,7 @@ plaintext payloads are rejected when the key is loaded.
       sending so send duration never delays transcript capture.
       --end-call hangs up after the reply plays (goodbye+task ack,
       screening close). Name is phoneticised for TTS automatically
-      (Hittin / हितेन); write "Hiten" in the text as usual.
+      (Hi-ten / हितेन); write "Hiten" in the text as usual.
 
 Watcher contract (watcher_contract.py, CALLME.md): turn=1
 type="greeting" ("[CALL_CONNECTED] ...") is NOT Hiten speaking --
@@ -216,25 +216,15 @@ def github_fallback(session, turn, collector, found, deadline):
 
 
 def ensure_warm_sender():
-    """Start warm-sender daemon if absent (detached). Called at
-    watcher start -- while the phone is still ringing -- so the
-    greeting/reply chunk 0 never pays a cold MQTT connect (live
-    out-ppde76: 2123ms connect on greeting send, warm sender was
-    not running)."""
-    import os
-    from stream_reply import WARM_SOCKET
-    if os.environ.get("WARM_SENDER") == "0" or WARM_SOCKET.exists():
-        return False
-    try:
-        subprocess.Popen(
-            [sys.executable,
-             str(Path(__file__).resolve().parent / "stream_reply.py"),
-             "--warm-sender", "--warm-idle-seconds", "3600"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True)
-        return True
-    except Exception:  # noqa: BLE001 - direct path still works
-        return False
+    """Start warm-sender daemon if absent/dead (detached). Called
+    at watcher start -- while the phone is still ringing -- and
+    before every streaming send, so greeting/reply chunk 0 never
+    pays a cold MQTT connect (live out-ppde76: 2123ms connect on
+    greeting send, warm sender was not running). Probes the
+    socket (a stale socket file no longer blocks respawn) and
+    logs daemon timing to .warm-sender.log, not DEVNULL."""
+    from stream_reply import ensure_warm_sender as _ensure
+    return _ensure(idle_seconds=3600)
 
 
 def auto_greet(session, payload, mqtt_holder=None):
@@ -258,6 +248,7 @@ def auto_greet(session, payload, mqtt_holder=None):
     lang = payload.get("suggested_language") or "hi"
     turn = payload.get("turn", 1)
     agent_timing("auto_greet_start", session, turn)
+    ensure_warm_sender()
     try:
         log = open(Path(__file__).resolve().parent
                    / ".auto-greet.log", "ab")
@@ -462,6 +453,7 @@ def main():
         return 0
     if args.send_reply_stream:
         from stream_reply import send_streaming_reply
+        ensure_warm_sender()  # auto-ensure even with no watcher
         stats = send_streaming_reply(
             args.session, args.turn, args.text, args.language,
             wav_out=f"reply-{args.session}-{args.turn}.wav",
