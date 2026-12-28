@@ -2,7 +2,7 @@
 """End-to-end encryption + authentication for relay MQTT payloads.
 
 Audit A1: broker.emqx.io is public with no auth — anyone can subscribe
-`corry-relay/#` and read every transcript/reply, or publish fakes.
+`<namespace>/#` and read every transcript/reply, or publish fakes.
 Session ids being unguessable does not help against a wildcard
 subscription. Fix: every JSON payload on the up / down / down-chunk
 topics is wrapped in an authenticated-encryption envelope:
@@ -14,19 +14,19 @@ encrypt-then-MAC with HMAC-SHA256 over nonce||ct. Subkeys derived
 from the master key via HMAC labels. Tampered or wrong-key payloads
 fail MAC verification and are dropped by receivers.
 
-Key distribution: 32-byte hex key in the PRIVATE corry-calls repo at
-relay/mqtt-key.txt. The runner fetches it with PRIVATE_TOKEN
-(relay.py get_file); the agent reads it via the github_calls helper
-(cached locally, 0600, never committed). The key itself never travels
-over MQTT and never lands in the public repo.
+Key distribution (migration step 1): MQTT_KEY_HEX env FIRST on
+both sides (Actions secret on the runner, agent env locally);
+fallback is the legacy private-repo file relay/mqtt-key.txt
+(runner fetches with PRIVATE_TOKEN; agent via the github helper,
+cached locally 0600). Generate per owner: openssl rand -hex 32.
+The key never travels over MQTT and never lands in a public repo.
 
 Degraded mode: if no key can be loaded, payloads go plaintext and a
-loud warning is logged — a call that works beats a call that doesn't,
-but that state must be treated as a privacy incident, not normal.
-When a key IS loaded, receivers reject plaintext payloads (a fake
-plaintext transcript/reply must not be acted on). The GitHub-file
-fallback channel (private repo) remains plaintext JSON by design:
-it is already authenticated by the GitHub token.
+loud warning is logged -- treat that as a privacy incident, not
+normal. Set MQTT_REQUIRE_KEY=1 to fail closed instead: wrap()
+raises and plaintext payloads are rejected, so a missing key can
+never silently degrade to plaintext on the public broker. When a
+key IS loaded, receivers always reject plaintext payloads.
 """
 import base64
 import hashlib
@@ -173,10 +173,25 @@ def load_key_agent(force=False):
     return None
 
 
+class KeyRequiredError(RuntimeError):
+    pass
+
+
+def require_key():
+    return os.environ.get("MQTT_REQUIRE_KEY", "").strip() == "1"
+
+
 def wrap(payload: dict, key=None) -> dict:
-    """Encrypt if a key is available, else return payload unchanged."""
+    """Encrypt if a key is available, else return payload unchanged
+    (degraded mode) -- or raise KeyRequiredError when
+    MQTT_REQUIRE_KEY=1 (fail closed, no plaintext on the broker)."""
     key = key if key is not None else _key
-    return encrypt_payload(payload, key) if key else payload
+    if key:
+        return encrypt_payload(payload, key)
+    if require_key():
+        raise KeyRequiredError(
+            "MQTT_KEY_HEX unavailable and MQTT_REQUIRE_KEY=1")
+    return payload
 
 
 def unwrap(data, key=None, require_enc=None):
@@ -196,5 +211,7 @@ def unwrap(data, key=None, require_enc=None):
     if not isinstance(data, dict):
         return None
     if key and (require_enc is None or require_enc):
+        return None
+    if require_key():
         return None
     return data
