@@ -2,18 +2,18 @@
 """Watcher contract shared by watch_listener.py, watch_turn.py and
 stream_reply.py (2026-12-28 voice-pipeline fixes, Part 1).
 
-The relay now emits, for Hiten calls with no custom greeting:
+The relay now emits, for owner calls with no custom greeting:
 
-- turn=1, type="greeting", text="[CALL_CONNECTED] Greet Hiten briefly
+- turn=1, type="greeting", text="[CALL_CONNECTED] Greet the owner briefly
   in your own voice." the moment the call connects (live greeting in
-  Corry's own voice, no pre-recorded clip). This is NOT something
-  Hiten said: never post it to chat as "You said", never reply to it
+  the agent's own voice, no pre-recorded clip). This is NOT something
+  the owner said: never post it to chat as "You said", never reply to it
   as a transcript. Greet briefly (1 short sentence) as turn 1.
-- If Hiten speaks first, his speech is turn=2 and SUPERSEDES the
+- If the owner speaks first, their speech is turn=2 and SUPERSEDES the
   greeting: a greeting that surfaces after turn 2 exists must be
   skipped, and a greeting reply drafted while turn 2 arrived must
   never be sent (stale-reply guard).
-- Partial transcripts (partial=true) surface early so Corry can warm
+- Partial transcripts (partial=true) surface early so the agent can warm
   up / pre-draft, but audio must NEVER be sent from a partial alone:
   restart the watcher for the SAME turn and wait for the final.
 - Replay guard: last_handled_turn is persisted per session (local
@@ -141,7 +141,7 @@ def annotate_payload(payload, session=None, received_ts=None):
                 "speech. Never post this as 'You said'.")
         else:
             payload["watcher_note"] = (
-                "CALL_CONNECTED greeting turn: Hiten did NOT say "
+                "CALL_CONNECTED greeting turn: the owner did NOT say "
                 "this; never post as 'You said'. Start watcher "
                 "for turn+1 FIRST, then greet briefly (1 short "
                 "sentence, his language) as this turn. If a newer "
