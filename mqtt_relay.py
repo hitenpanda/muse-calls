@@ -55,6 +55,20 @@ def topic(session, direction):
     return f"corry-relay/{session}/{direction}"
 
 
+def unique_client_id(prefix, session=""):
+    """Per-PROCESS unique MQTT client id.
+
+    Two connections with the same client id kick each other off the
+    broker in a WS-close reconnect loop (live 2026-12-28 out-xb47m7:
+    turn-2 + turn-3 watchers both used corry-agent-<session>).
+    Generate ONCE per process/watcher instance and reuse it across
+    that instance's reconnects (persistent-session QoS1 queueing
+    still works within the instance); never share across instances.
+    """
+    base = f"{prefix}-{session}" if session else prefix
+    return f"{base}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+
 def _encode_length(n):
     out = b""
     while True:
