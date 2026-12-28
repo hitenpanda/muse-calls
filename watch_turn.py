@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""Agent-side relay watcher: wake Corry the instant Hiten's transcript lands.
+
+Usage:
+  watch_turn.py <session> <turn> [--timeout 600]
+      Subscribes to MQTT topic corry-relay/<session>/up (broker.emqx.io,
+      see mqtt_relay.py); exits printing the transcript JSON
+      {"turn": n, "text": ..., "language": ...} the moment that turn
+      (or a later one, if the watcher fell behind) is pushed. Retained
+      messages + GitHub file polling run as fallbacks. Run as a
+      background exec so the completion handoff wakes Corry immediately.
+      Start it BEFORE the turn happens (right after dispatching the
+      call for turn 1, right after sending each reply for the next).
+      Prints ENDED if the call ends, TIMEOUT on timeout.
+
+  watch_turn.py --send-reply <reply.wav> <session> <turn>
+      Send the reply over BOTH channels in parallel: MQTT push
+      (retained QoS1, sent twice) AND GitHub commit of
+      relay/<session>/reply-<turn>.wav. The runner plays whichever
+      arrives first and ignores the duplicate. (MQTT-only sending is
+      what lost replies live on 2026-12-27 — never again.)
+      --no-github skips the commit (simulation only).
+
+  watch_turn.py --ping-down <session> <turn>
+      Ping only (no audio): tells the runner to fetch the reply WAV
+      from GitHub immediately.
+
+Session ids must be hard to guess and are never logged raw. MQTT payloads
+are encrypted+HMACed (mqtt_crypto.py, key in the private repo);
+plaintext payloads are rejected when the key is loaded.
+
+  watch_turn.py --send-reply-stream --text "<reply>" --language hi|en
+      <session> <turn> [--end-call]
+      Fast path: streaming TTS chunks (first audio ~1s) + full-WAV
+      fallback on both channels. Start the turn+1 watcher BEFORE
+      sending so send duration never delays transcript capture.
+      --end-call hangs up after the reply plays (goodbye+task ack,
+      screening close). Name is phoneticised for TTS automatically
+      (Hittin / हितेन); write "Hiten" in the text as usual.
+
+Watcher contract (watcher_contract.py, CALLME.md): turn=1
+type="greeting" ("[CALL_CONNECTED] ...") is NOT Hiten speaking --
+never post it as "You said"; greet briefly (1 short sentence) as
+turn 1. If turn 2 already exists the greeting is superseded and
+skipped. Partials surface early (warm/pre-draft only, never send
+audio from a partial; restart watcher for the SAME turn). Sends
+are stale-guarded: if a newer turn arrived while drafting, the old
+reply is aborted (exit 3, STALE_REPLY_ABORTED) and no audio goes
+out; --allow-stale overrides deliberately. Replay guard persists
+last_handled_turn per session (--allow-replay to re-read).
+AGENT_TIMING stderr lines carry stage timestamps only.
+
+  watch_turn.py --hold <session> <turn>
+      Long-work signal ONLY: extends the runner reply deadline
+      (300s cap, once). It does NOT start an announcement or music
+      early: runner plays one filler at ~5s after speech end if no
+      reply yet, then hold music at 8s with NO announcement;
+      reply/caller speech cuts music instantly.
+"""
+import argparse
+import base64
+import json
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mqtt_relay import MqttRelay, topic  # noqa: E402
+from watcher_contract import (  # noqa: E402
+    TurnCollector, agent_timing, ensure_key_cache_perms,
+    stale_check)
+
+GITHUB_CALLS = (Path.home() / "workspace/custom-connectors/"
+                "custom.github-actions-calls/bin/github_calls.py")
+
+
+def _github_put_end_marker(session, turn):
+    """GitHub fallback for end_call: relay/<session>/reply-<turn>.end
+    marker beside the WAV (runner checks MQTT flag primarily)."""
+    try:
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".end",
+                                         delete=False) as f:
+            f.write("end_call\n")
+            marker = f.name
+        subprocess.run(
+            [sys.executable, str(GITHUB_CALLS), "put-file",
+             f"relay/{session}/reply-{turn}.end", marker,
+             f"relay end_call {turn}"],
+            capture_output=True, text=True, timeout=60)
+    except Exception:  # noqa: BLE001 - MQTT flag is primary
+        pass
+
+
+def _github_put_reply(session, turn, wav_path, results):
+    started = time.time()
+    try:
+        out = subprocess.run(
+            [sys.executable, str(GITHUB_CALLS), "put-file",
+             f"relay/{session}/reply-{turn}.wav", str(wav_path),
+             f"relay reply {turn}"],
+            capture_output=True, text=True, timeout=60).stdout
+        status = json.loads(out).get("status")
+        results["github"] = f"status={status} in {time.time()-started:.1f}s"
+    except Exception as exc:  # noqa: BLE001
+        results["github"] = f"FAILED {exc}"
+
+
+def send_reply(session, turn, wav_path=None, use_github=True,
+               end_call=False, allow_stale=False):
+    ensure_key_cache_perms()
+    if not allow_stale:
+        blocked, reason, newer = stale_check(session, turn)
+        if blocked:
+            agent_timing("stale_reply_aborted", session, turn,
+                         newer_turn=newer or 0)
+            print(f"STALE_REPLY_ABORTED turn={turn}: {reason}; "
+                  "no audio sent, answer the newer turn")
+            return 3
+    agent_timing("reply_send_start", session, turn,
+                 end_call=int(end_call))
+    started = time.time()
+    payload = {"turn": turn, "sent_ts": time.time()}
+    if end_call:
+        payload["end_call"] = True
+    if wav_path:
+        payload["wav_b64"] = base64.b64encode(
+            Path(wav_path).read_bytes()).decode()
+    results = {}
+    github_thread = None
+    if wav_path and use_github:
+        github_thread = threading.Thread(
+            target=_github_put_reply,
+            args=(session, turn, wav_path, results), daemon=True)
+        github_thread.start()
+        if end_call:
+            threading.Thread(target=_github_put_end_marker,
+                             args=(session, turn), daemon=True).start()
+    # MQTT: QoS1 encrypted, NOT retained (retained never reaches late
+    # subscribers on this broker and only widens exposure), wait for
+    # broker ack, then a second copy ~1s later in case the runner
+    # was mid-reconnect for the first.
+    import mqtt_crypto
+    wire = mqtt_crypto.wrap(payload, key=mqtt_crypto.load_key_agent())
+    mqtt_result = "FAILED"
+    for attempt in range(3):
+        try:
+            mqtt = MqttRelay().connect()
+            acked = mqtt.publish_json(topic(session, "down"), wire,
+                                      retain=False, wait_ack=True)
+            mqtt_result = f"acked={acked} in {time.time()-started:.1f}s"
+            time.sleep(1.0)
+            try:
+                mqtt.publish_json(topic(session, "down"), wire,
+                                  retain=False)
+            except Exception:  # noqa: BLE001 - first copy already acked
+                pass
+            mqtt.close()
+            break
+        except Exception as exc:  # noqa: BLE001
+            mqtt_result = f"FAILED attempt {attempt}: {exc}"
+            time.sleep(1)
+    if github_thread is not None:
+        github_thread.join(timeout=65)
+    agent_timing("reply_send_done", session, turn,
+                 total_ms=round((time.time() - started) * 1000))
+    print(f"sent reply turn {turn}: MQTT {mqtt_result}; "
+          f"GitHub {results.get('github', 'skipped')}; "
+          f"total {time.time()-started:.1f}s")
+    if "FAILED" in mqtt_result and "FAILED" in results.get("github", ""):
+        return 1
+    return 0
+
+
+def github_fallback(session, turn, collector, found, deadline):
+    """Poll relay/<session>/user-<turn..turn+2>.txt (+ status) via
+    connector, feeding the contract collector in turn order so a
+    greeting file beside a real turn-2 file surfaces turn 2 only."""
+    last_status_check = 0.0
+    while not found.is_set() and time.time() < deadline:
+        try:
+            for fturn in range(turn, turn + 3):
+                out = subprocess.run(
+                    [sys.executable, str(GITHUB_CALLS), "get-file",
+                     f"relay/{session}/user-{fturn}.txt"],
+                    capture_output=True, text=True, timeout=30).stdout
+                data = json.loads(out)
+                if data.get("status") == 200:
+                    payload = json.loads(data["text"])
+                    payload.setdefault("turn", fturn)
+                    collector.feed(payload)
+            payload = collector.ready()
+            if payload is not None and not found.is_set():
+                found.payload = payload
+                found.set()
+                return
+            if time.time() - last_status_check > 10:
+                last_status_check = time.time()
+                out = subprocess.run(
+                    [sys.executable, str(GITHUB_CALLS), "get-file",
+                     f"relay/{session}/status.txt"],
+                    capture_output=True, text=True, timeout=30).stdout
+                status_text = json.loads(out).get("text", "").strip()
+                if status_text in ("ended", "busy", "declined",
+                                   "failed", "no-answer"):
+                    if not found.is_set():
+                        found.payload = {"ended": True,
+                                         "status": status_text}
+                        found.set()
+                    return
+        except Exception:  # noqa: BLE001 - fallback only, keep polling
+            pass
+        found.wait(timeout=2)
+
+
+def watch(session, turn, timeout, use_github=True,
+          allow_replay=False):
+    ensure_key_cache_perms()
+    deadline = time.time() + timeout
+    found = threading.Event()
+    found.payload = None
+    collector = TurnCollector(session, min_turn=turn,
+                              allow_replay=allow_replay)
+    agent_timing("watcher_start", session, turn)
+    if use_github:
+        threading.Thread(
+            target=github_fallback,
+            args=(session, turn, collector, found, deadline),
+            daemon=True).start()
+
+    def on_message(payload, retained=False):
+        if not payload:
+            return
+        try:
+            raw = json.loads(payload)
+        except ValueError:
+            return
+        import mqtt_crypto
+        data = mqtt_crypto.unwrap(
+            raw, key=mqtt_crypto.load_key_agent())
+        if data is None:
+            return  # undecryptable / fake plaintext: drop
+        if data.get("type") == "status":
+            if data.get("status") in ("ended", "busy", "declined",
+                                      "failed", "no-answer") \
+                    and not found.is_set():
+                if retained:
+                    # Retained "ended" + retained transcript race on
+                    # subscribe: give the transcript 2s to win.
+                    def _ended_later(status=data.get("status")):
+                        if not found.wait(timeout=2):
+                            found.payload = {"ended": True,
+                                             "status": status}
+                            found.set()
+                    threading.Thread(target=_ended_later,
+                                     daemon=True).start()
+                else:
+                    found.payload = {"ended": True,
+                                     "status": data.get("status")}
+                    found.set()
+            return
+        # Accept the requested turn or a later one (watcher fell
+        # behind / backlog): greeting supersede, partial annotation
+        # and the replay guard live in the contract collector.
+        if data.get("turn", 0) >= turn and data.get("text"):
+            collector.feed(data)
+            payload_out = collector.ready()
+            if payload_out is not None and not found.is_set():
+                found.payload = payload_out
+                found.set()
+
+    while not found.is_set() and time.time() < deadline:
+        mqtt = None
+        try:
+            connect_started = time.time()
+            mqtt = MqttRelay(
+                client_id=f"corry-agent-{session}",
+                clean_session=False).connect()
+            agent_timing(
+                "mqtt_connect", session, turn,
+                connect_ms=round(
+                    (time.time() - connect_started) * 1000))
+            mqtt.subscribe(topic(session, "up"), on_message)
+            print(f"watching turn {turn}", file=sys.stderr)
+            while not found.is_set() and time.time() < deadline \
+                    and mqtt.connected.is_set():
+                # Poll the collector so a greeting held in its
+                # supersede grace window surfaces promptly.
+                payload_out = collector.ready()
+                if payload_out is not None:
+                    found.payload = payload_out
+                    found.set()
+                    break
+                found.wait(timeout=0.1 if collector.has_pending()
+                           else 1)
+        except Exception as exc:  # noqa: BLE001 - reconnect
+            print(f"MQTT watch reconnecting: {exc}", file=sys.stderr)
+            found.wait(timeout=2)
+        finally:
+            if mqtt:
+                mqtt.close()
+
+    if found.is_set() and found.payload:
+        if found.payload.get("ended"):
+            status = found.payload.get("status") or "ended"
+            agent_timing("watcher_ended", session, turn)
+            print("ENDED" if status == "ended"
+                  else status.upper().replace("-", "_"))
+            return 0
+        print(json.dumps(found.payload, ensure_ascii=False))
+        return 0
+    agent_timing("watcher_timeout", session, turn)
+    print("TIMEOUT")
+    return 1
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("session")
+    parser.add_argument("turn", type=int)
+    parser.add_argument("--timeout", type=int, default=600)
+    parser.add_argument("--send-reply", metavar="WAV",
+                        help="send reply WAV via MQTT + GitHub in parallel")
+    parser.add_argument("--ping-down", action="store_true",
+                        help="ping runner to fetch reply WAV from GitHub")
+    parser.add_argument("--no-github", action="store_true",
+                        help="simulation only: skip GitHub channel")
+    parser.add_argument("--send-reply-stream", action="store_true",
+                        help="stream TTS reply chunks (fast path)")
+    parser.add_argument("--text", help="reply text for streaming")
+    parser.add_argument("--language", default="en")
+    parser.add_argument("--hold", action="store_true",
+                        help="long-work signal: extend reply deadline "
+                             "(300s cap) only; filler ~5s once, music "
+                             "at 8s with no announcement (runner)")
+    parser.add_argument("--allow-replay", action="store_true",
+                        help="re-surface an already handled turn")
+    parser.add_argument("--allow-stale", action="store_true",
+                        help="send even if a newer turn arrived / "
+                             "turn is partial (deliberate override)")
+    parser.add_argument("--end-call", action="store_true",
+                        help="hang up after this reply plays "
+                             "(goodbye+task ack / screening close)")
+    args = parser.parse_args()
+    if args.hold:
+        # Encrypted hold signal on down topic. New contract: this
+        # ONLY extends the reply deadline (300s cap, once); it does
+        # not start an announcement/music early. Runner: one filler
+        # at ~5s after speech end if no reply yet, hold music at 8s
+        # with no announcement, reply/speech cuts music instantly.
+        ensure_key_cache_perms()
+        if not args.allow_stale:
+            blocked, reason, newer = stale_check(
+                args.session, args.turn)
+            if blocked:
+                agent_timing("stale_reply_aborted", args.session,
+                             args.turn, newer_turn=newer or 0)
+                print(f"STALE_REPLY_ABORTED turn={args.turn}: "
+                      f"{reason}; hold not sent")
+                return 3
+        agent_timing("hold_send", args.session, args.turn)
+        import mqtt_crypto
+        payload = {"turn": args.turn, "hold": True,
+                   "sent_ts": time.time()}
+        wire = mqtt_crypto.wrap(
+            payload, key=mqtt_crypto.load_key_agent())
+        mqtt = MqttRelay().connect()
+        mqtt.publish_json(topic(args.session, "down"), wire,
+                          retain=False, wait_ack=True)
+        mqtt.close()
+        print(f"HOLD sent turn={args.turn}")
+        return 0
+    if args.send_reply_stream:
+        from stream_reply import send_streaming_reply
+        stats = send_streaming_reply(
+            args.session, args.turn, args.text, args.language,
+            wav_out=f"reply-{args.session}-{args.turn}.wav",
+            use_github=not args.no_github, end_call=args.end_call,
+            allow_stale=args.allow_stale)
+        print(f"streamed reply turn {args.turn}: {stats}")
+        return 3 if stats.get("stale_aborted") else 0
+    if args.send_reply:
+        return send_reply(args.session, args.turn, args.send_reply,
+                          use_github=not args.no_github,
+                          end_call=args.end_call,
+                          allow_stale=args.allow_stale)
+    if args.ping_down:
+        return send_reply(args.session, args.turn, None,
+                          use_github=False, end_call=args.end_call,
+                          allow_stale=args.allow_stale)
+    return watch(args.session, args.turn, args.timeout,
+                 use_github=not args.no_github,
+                 allow_replay=args.allow_replay)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
