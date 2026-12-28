@@ -352,12 +352,18 @@ jobs:
           key: corry-relay-v2
           restore-keys: corry-relay-v1
 
-      - name: Ensure libopus
+      - name: Ensure libopus + libspeexdsp (AEC)
         if: env.SKIP != '1' && contains(env.MODE, 'relay')
         run: |
-          ldconfig -p | grep -q libopus.so.0 || \
-            (sudo apt-get update -qq && sudo apt-get install -y -qq libopus0)
+          # libspeexdsp1: SpeexDSP AEC, BSD-3-Clause (Xiph), tested
+          # 1.2.1.  If install fails, aec.py falls back to the legacy
+          # RMS gate (aec_available=0 in TIMING logs).
+          (ldconfig -p | grep -q libopus.so.0 && \
+           ldconfig -p | grep -q libspeexdsp.so.1) || \
+            (sudo apt-get update -qq && \
+             sudo apt-get install -y -qq libopus0 libspeexdsp1) || true
           python3 -c "import opus_media; print('opus:', opus_media.OPUS_AVAILABLE, opus_media.OPUS_VERSION)"
+          python3 -c "import aec; print('aec_available:', int(aec.AEC_AVAILABLE), 'aec_engine:', aec.AEC_ENGINE)"
 
       - name: Relay call to Corry
         if: env.SKIP != '1' && contains(env.MODE, 'relay')
