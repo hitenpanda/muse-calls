@@ -266,7 +266,7 @@ def play_hold_c(lang, stop):
 
 
 def start_chunk_reply():
-    time.sleep(0.35)
+    time.sleep(0.75)  # after 0.35s resume grace (2026-12-28)
     # Simulate run_call's on_chunk_pcm(first=True): stops active_hold_stop
     # and flushes ONCE before queueing chunk 0.
     hs = bus.active_hold_stop
@@ -334,10 +334,10 @@ check("GitHub fallback stops hold BEFORE play_pcm",
 # 2c. Follow-up speech queued during reply_wait breaks out immediately
 call, bus = FakeCall(), FakeBus()
 call.say()
-threading.Timer(0.25, lambda: call.say()).start()
-threading.Timer(0.55, lambda: (bus.replies.__setitem__(2, make_wav()),
+threading.Timer(0.65, lambda: call.say()).start()
+threading.Timer(0.95, lambda: (bus.replies.__setitem__(2, make_wav()),
                                bus.reply_event.set())).start()
-threading.Timer(0.85, call.ended.set).start()
+threading.Timer(1.25, call.ended.set).start()
 t0 = time.time()
 turns = relay.serve(
     call, bus, "sim-preempt", time.time() + 5,
