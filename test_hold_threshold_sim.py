@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Hold threshold proof (live bug 2026-12-28): announcement+music
-ONLY if no reply by 8s after speech end.
-(a) reply at 3s -> no hold  (b) reply at 6s -> no hold
-(c) no reply by 8s -> announcement + real music frames >0,
-    reply at 12s cuts music. Run: python3 test_hold_threshold_sim.py
+"""Hold gate proof (out-k1cylc 2026-12-28, music at random times):
+music ONLY after the agent's live interim calm-wait line.
+(a) reply at 3s -> no music  (b) slow turn past old 10.5s timer,
+    no interim -> NO music  (c) interim line -> real music frames
+    >0, reply cuts music. Run: python3 test_hold_threshold_sim.py
 """
 import io, os, queue, sys, threading, time, wave
 from pathlib import Path
@@ -19,8 +19,8 @@ class FakeCall:
     def __init__(self):
         self.ended = threading.Event(); self.vad_speaking = threading.Event()
         self._u = queue.Queue(); self._bye = False
-    def say(self):
-        now = time.time(); self._u.put((b"\x01\x00" * 8000, now - 1, now, now))
+    def say(self, ago=0.0):
+        now = time.time(); self._u.put((b"\x01\x00" * 8000, now - ago - 1, now - ago, now))
     def next_utterance_meta(self, client, deadline):
         while time.time() < deadline:
             if self.ended.is_set(): return None
@@ -38,6 +38,10 @@ class FakeBus:
         self.replies = {}; self.hold_turns = set()
         self.reply_event = threading.Event(); self.published = []
         self.chunks = None; self.chunk_turn_played = None
+        self.interim_done_at = None
+    def interim_status(self, turn):
+        if self.interim_done_at is None: return False, None
+        return True, self.interim_done_at
     def publish_transcript(self, p): self.published.append(p)
     def take_reply(self, turn):
         return (True, self.replies.pop(turn)) if turn in self.replies else (False, None)
@@ -50,7 +54,7 @@ def wav_bytes():
         w.writeframes(b"\x01\x00" * 1600)
     return buf.getvalue()
 
-def scenario(reply_at):
+def scenario(reply_at, ago=0.0, interim=False):
     call, bus, events = FakeCall(), FakeBus(), []
     frames = [0]
     def play_hold(lang, stop_event):
@@ -64,7 +68,8 @@ def scenario(reply_at):
             i = (i + 320) % len(music); frames[0] += 1
             time.sleep(0.018)
         events.append(("music_stop", time.time()))
-    call.say(); t0 = time.time()
+    call.say(ago=ago); t0 = time.time()
+    if interim: bus.interim_done_at = t0 + 0.3
     threading.Timer(reply_at, lambda: (bus.replies.__setitem__(1, wav_bytes()),
                                        bus.reply_event.set())).start()
     threading.Timer(reply_at + 0.6, call.ended.set).start()
@@ -76,21 +81,28 @@ def scenario(reply_at):
                 get_file_fn=lambda path: None, play_hold=play_hold)
     return t0, events, frames[0], played
 
-for at in (3, 6):
-    t0, ev, fr, played = scenario(at)
-    check(f"reply at {at}s: no hold announcement/music",
-          ev == [] and fr == 0 and len(played) == 1, f"(events={ev} frames={fr})")
+t0, ev, fr, played = scenario(3)
+check("reply at 3s: no music", ev == [] and fr == 0 and len(played) == 1,
+      f"(events={ev} frames={fr})")
 
-t0, ev, fr, played = scenario(12)
+# Slow NORMAL turn: speech ended 11s ago (past old auto-timer),
+# reply 1.5s into wait, no interim/hold line -> NO music. This
+# was the out-k1cylc "random music".
+t0, ev, fr, played = scenario(1.5, ago=11.0)
+check("slow turn past 10.5s, no interim: NO music",
+      ev == [] and fr == 0 and len(played) == 1,
+      f"(events={ev} frames={fr})")
+
+t0, ev, fr, played = scenario(2.5, interim=True)
 kinds = [e[0] for e in ev]
-check("no reply by 8s: announcement then music", kinds[:2] == ["announce", "music_start"], f"({kinds})")
-check("announcement at >=8s after speech end",
-      ev and ev[0][1] - t0 >= 7.8, f"({ev[0][1]-t0:.2f}s)" if ev else "")
+check("interim line -> music starts", kinds[:2] == ["announce", "music_start"], f"({kinds})")
+check("music only after interim line done",
+      ev and ev[0][1] - t0 >= 0.3, f"({ev[0][1]-t0:.2f}s)" if ev else "")
 check("music frames actually sent >0", fr > 50, f"(frames={fr})")
-check("reply at 12s cut music and played",
+check("reply cut music and played",
       "music_stop" in kinds and len(played) == 1
-      and ev[-1][1] - t0 < 12.6, f"(stop={ev[-1][1]-t0:.2f}s)" if ev else "")
-check("single announcement, no loop", kinds.count("announce") == 1)
+      and ev[-1][1] - t0 < 3.1, f"(stop={ev[-1][1]-t0:.2f}s)" if ev else "")
+check("single music start, no loop", kinds.count("announce") == 1)
 
 print("\n" + (f"FAILURES: {FAIL}" if FAIL else "ALL PASS"))
 sys.exit(1 if FAIL else 0)
