@@ -192,7 +192,7 @@ check("continuous listening: speech during reply wait answered",
 
 # 4. VAD emit trim + callback (no threads: call _emit directly)
 class FakeClient:
-    aor = "sip:corry@sip.linphone.org"
+    aor = "sip:agent@sip.linphone.org"
     from_tag = "tag"
     local_ip = "127.0.0.1"
 
@@ -209,8 +209,8 @@ check("emit trims trailing silence (0.4 pre + 1.0 speech + 0.15 tail)",
       abs(len(item[0]) - int(1.55 * 16000)) <= 320,
       f"pcm_bytes={len(item[0])}")
 check("on_utterance fired for segment STT", len(got) == 1)
-check("endpoint 0.4s / min speech 0.25s",
-      Call.SILENCE_END == 0.75 and Call.MIN_SPEECH == 0.25)
+check("endpoint 0.65s / min speech 0.25s",
+      Call.SILENCE_END == 0.65 and Call.MIN_SPEECH == 0.25)
 src = (HERE / "converse.py").read_text()
 check("vad_speaking not cleared on quiet tail packets",
       "still in utterance; vad_speaking stays set" in src)
