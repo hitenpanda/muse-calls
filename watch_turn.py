@@ -67,7 +67,6 @@ import sys
 import threading
 import time
 from pathlib import Path
-from envutil import env_str
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mqtt_relay import MqttRelay, topic, unique_client_id  # noqa: E402
@@ -75,10 +74,10 @@ from watcher_contract import (  # noqa: E402
     TurnCollector, agent_timing, ensure_key_cache_perms,
     stale_check)
 
-GITHUB_CALLS = Path(env_str(
+GITHUB_CALLS = Path(os.environ.get(
     "GITHUB_CALLS_HELPER",
-    str(Path.home() / "workspace/custom-connectors/"
-        "custom.github-actions-calls/bin/github_calls.py")))
+    Path.home() / "workspace/custom-connectors/"
+    "custom.github-actions-calls/bin/github_calls.py"))
 
 
 def _github_put_end_marker(session, turn):
