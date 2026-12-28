@@ -28,8 +28,8 @@ check("dedupe overlap words",
 check("dedupe no-op", relay._join_segments(["hello", "world"]) == "hello world")
 
 class FakeSip:
-    aor="sip:corryforhiten@sip.linphone.org"; from_tag="t"; local_ip="127.0.0.1"
-    domain="sip.linphone.org"; username="corryforhiten"; registered_at=None
+    aor="sip:corry@sip.linphone.org"; from_tag="t"; local_ip="127.0.0.1"
+    domain="sip.linphone.org"; username="corry"; registered_at=None
     registered_expires=None; cseq=1; call_id="id"
     def receive(self, timeout=0.2): time.sleep(0.02); return None
 class FakeBus:
