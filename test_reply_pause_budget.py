@@ -147,10 +147,10 @@ class FakeCall:
 
 first = (b"a", 0.0, 1.0, 1.0)
 for label, partial, lo, hi in [
-        ("complete partial: ~0.15s grace",
-         lambda: "sheet check kar do", 0.1, 0.45),
-        ("unknown (no partial): ~0.40s grace",
-         lambda: "", 0.3, 0.75),
+        ("complete partial: ~0.10s grace",
+         lambda: "sheet check kar do", 0.05, 0.45),
+        ("unknown (no partial): ~0.20s grace",
+         lambda: "", 0.15, 0.55),
         ("incomplete partial: stretched grace",
          lambda: "sheet check karo aur", 1.0, 3.0)]:
     # shrink incomplete stretch for test speed via param
@@ -185,7 +185,7 @@ def fake_transcribe(pcm):
     return f"text{len(pcm)}", "en"
 
 
-seg = relay.SegmentStt(fake_transcribe, lambda: (None, "hiten", ""))
+seg = relay.SegmentStt(fake_transcribe, lambda: (None, "owner", ""))
 seg.on_tentative(b"x" * 1000, speech_at=10.0, speech_end=11.0)
 seg.on_segment(b"x" * 1000, speech_at=10.0, speech_end=11.0)
 text, _ = seg.join([(b"x" * 1000, 10.0, 11.0, 11.6)])
@@ -206,8 +206,8 @@ seg._latest_partial_ts = time.time() - 60
 check("stale partial returns empty", seg.latest_partial_text() == "")
 
 # 6. Endpoint constants: total pause tolerance preserved.
-check("endpoint+unknown grace = 1.00s tolerance",
-      abs(Call.SILENCE_END + relay.RESUME_GRACE_S - 1.00) < 1e-9)
+check("endpoint+unknown grace = 1.10s tolerance (whole-thing)",
+      abs(Call.SILENCE_END + relay.RESUME_GRACE_S - 1.10) < 1e-9)
 check("tentative starts before endpoint",
       Call.TENTATIVE_SILENCE < Call.SILENCE_END)
 
