@@ -319,7 +319,8 @@ class JitterBuffer:
         self._flushed = False
         self.stats = {"received": 0, "duplicates": 0, "late": 0,
                       "reordered": 0, "decoded": 0, "fec_recovered": 0,
-                      "plc_frames": 0, "lost": 0, "overflow_dropped": 0}
+                      "plc_frames": 0, "lost": 0, "overflow_dropped": 0,
+                      "resyncs": 0, "starved_ticks": 0}
 
     def _extend(self, seq):
         """Unwrap a 16-bit seq near the highest seen (handles wrap)."""
@@ -365,9 +366,25 @@ class JitterBuffer:
             if len(self._buf) < self.depth_frames and not self._flushed:
                 return None
             self._started = True
-        if self._flushed and self._highest is not None \
-                and self._next > self._highest:
+        if self._highest is not None and self._next > self._highest:
+            # Starved: sender is silent (DTX) or packets are still in
+            # flight. NEVER PLC-advance past the highest seq seen —
+            # doing so races playout ahead of the sender and every
+            # real packet after that is dropped as "late" forever
+            # (live 2026-12-28 out-xb47m7: received=11760 late=11706
+            # decoded=54, Hiten's speech never reached VAD/STT).
+            # Return None; _playout simply waits for the next packet.
+            self.stats["starved_ticks"] += 1
             return None
+        if self._buf and self._next not in self._buf:
+            oldest = min(self._buf)
+            if oldest - self._next > 25:
+                # Gap >0.5s (DTX seq jump / long loss burst): resync
+                # to the oldest buffered packet instead of PLC-ing
+                # half a second of fake audio into VAD/STT.
+                self.stats["lost"] += oldest - self._next
+                self.stats["resyncs"] += 1
+                self._next = oldest
         payload = self._buf.pop(self._next, None)
         if payload is not None:
             self._next += 1
