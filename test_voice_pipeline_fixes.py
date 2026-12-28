@@ -2,11 +2,11 @@
 """Regression sims for the 2026-12-28 voice-pipeline fixes (offline, zero network).
 
 Covers:
-1. No pre-recorded voice clips in Hiten live mode:
+1. No pre-recorded voice clips in Owner live mode:
    - turn=1 live greeting emitted without blocking; played when arriving
-   - Hiten speaking before turn=1 greeting supersedes it immediately as turn=2
+   - Owner speaking before turn=1 greeting supersedes it immediately as turn=2
    - play_filler=None spawns no filler calls
-   - live_signoff=True waits for Corry's live closing reply + playback idle
+   - live_signoff=True waits for the agent's live closing reply + playback idle
      (never plays pre-recorded signoff-*.wav, never triggers hold music)
    - silent agent on plain live goodbye times out cleanly to BYE
 2. Hold + streaming reply races:
@@ -65,11 +65,11 @@ def make_wav(rate=8000, seconds=0.1, amp=1000):
 
 
 class FakeSip:
-    aor = "sip:corry@sip.linphone.org"
+    aor = "sip:agent@sip.linphone.org"
     from_tag = "t"
     local_ip = "127.0.0.1"
     domain = "sip.linphone.org"
-    username = "corry"
+    username = "agent"
     registered_at = None
     registered_expires = None
     cseq = 1
@@ -126,7 +126,13 @@ class FakeBus:
         self.chunk_turn_played = None
         self.chunk_interrupted_turn = None
         self.active_hold_stop = None
+        self.interim_done_at = None
         self._chunk_lock = threading.RLock()
+
+    def interim_status(self, turn):
+        if self.interim_done_at is None:
+            return False, None
+        return True, self.interim_done_at
 
     def publish_transcript(self, payload):
         self.published.append(payload)
@@ -200,7 +206,7 @@ check("live greeting played and zero pre-recorded wavs",
       len(played) == 1 and wav_files == [],
       f"(played={len(played)} wav_files={wav_files})")
 
-# 1b. Hiten speaks BEFORE turn=1 greeting arrives -> immediately turn=2
+# 1b. Owner speaks BEFORE turn=1 greeting arrives -> immediately turn=2
 call, bus = FakeCall(), FakeBus()
 played, wav_files = [], []
 call.say()
@@ -218,7 +224,7 @@ check("speaking before greeting sends turn=2 immediately",
       [p["turn"] for p in bus.published] == [1, 2] and len(played) == 1,
       f"(turns={[p['turn'] for p in bus.published]} played={len(played)})")
 
-# 1c. Live goodbye waits for Corry's closing reply + wait_playback_idle, no hold/signoff wav
+# 1c. Live goodbye waits for the agent's closing reply + wait_playback_idle, no hold/signoff wav
 call, bus = FakeCall(), FakeBus()
 events = []
 call.say()
@@ -283,6 +289,7 @@ def start_chunk_reply():
 
 
 call.say()
+bus.interim_done_at = time.time()  # calm line done -> music, then chunk cuts
 threading.Thread(target=start_chunk_reply, daemon=True).start()
 relay.serve(
     call, bus, "sim-chk", time.time() + 5,
@@ -316,6 +323,7 @@ def get_gh(path):
 
 
 call.say()
+bus.interim_done_at = time.time()
 threading.Timer(0.35, gh_ready.set).start()
 threading.Timer(2.2, call.ended.set).start()
 relay.serve(
@@ -415,7 +423,7 @@ def stt_fn(pcm):
     return f"word{n}", "en"
 
 
-stt = relay.SegmentStt(stt_fn, lambda: (sbus, "hiten", ""))
+stt = relay.SegmentStt(stt_fn, lambda: (sbus, "owner", ""))
 stt.on_segment(b"empty", 10.0, 10.5)
 stt.on_segment(b"a", 10.0, 10.6)  # same speech_at!
 time.sleep(0.2)
@@ -474,6 +482,7 @@ call, bus = FakeCall(), FakeBus()
 seq_events = []
 now_f = time.time()
 call._u.put((b"\x01\x00" * 1600, now_f - 4.9, now_f - 4.8, now_f))
+bus.interim_done_at = time.time() + 2.8  # filler ~2.2s, music after line
 threading.Timer(3.6, lambda: (bus.replies.__setitem__(1, make_wav()),
                               bus.reply_event.set())).start()
 threading.Timer(3.9, call.ended.set).start()
