@@ -50,7 +50,7 @@ try:
     t0 = time.time()
     stats = watch_turn.auto_greet(
         "sim-session",
-        {"turn": 1, "type": "greeting", "mode": "hiten",
+        {"turn": 1, "type": "greeting", "mode": "owner",
          "suggested_line": relay.GREETING_SUGGESTIONS[1],
          "suggested_language": "hi"})
     dt = time.time() - t0
@@ -64,7 +64,7 @@ check("auto_greet spawns detached live-TTS send <0.5s",
 check("auto_greet skips screening / no line",
       watch_turn.auto_greet("s", {"mode": "screening",
                                   "suggested_line": "x"}) is None
-      and watch_turn.auto_greet("s", {"mode": "hiten"}) is None)
+      and watch_turn.auto_greet("s", {"mode": "owner"}) is None)
 
 # --- generated music fallback -----------------------------------
 for v in (1, 2, 3):
@@ -148,7 +148,7 @@ def run_scenario(name, speech_ago, interim_at, reply_at):
         events.append((time.time(), "music_stop"))
 
     relay.serve(call, bus, "sim-" + name, time.time() + 8,
-                lambda pcm: ("hello corry", "en"),
+                lambda pcm: ("hello agent", "en"),
                 lambda pcm: "played", None,
                 put_file_fn=lambda *a: None,
                 get_file_fn=lambda p: None,
@@ -169,13 +169,16 @@ check("A interim -> music promptly after line (<1.5s, pre-10.5s)",
 check("A reply after music completes, music stopped",
       "music_stop" in names and "reply" in names, f"(events={ev})")
 
-# B: music already playing (speech 11s ago), interim arrives and
-# cuts it -> music rearms after line -> reply cuts it.
+# B: speech 11s ago (past old 10.5s auto-timer), interim at 0.8s.
+# NEW contract (out-k1cylc): NO music before the calm-wait line
+# however slow the turn; exactly one start, after the line.
 t0, ev = run_scenario("b", speech_ago=11.0, interim_at=0.8,
                       reply_at=3.0)
 starts = [t for t, e in ev if e == "music_start"]
-check("B music, interim cut, music rearms (2 starts)",
-      len(starts) == 2, f"(events={ev})")
+done_t = next((t for t, e in ev if e == "interim_done"), None)
+check("B no music before interim, one start after line",
+      len(starts) == 1 and done_t is not None
+      and starts[0] > done_t, f"(events={ev})")
 
 print("\n" + (f"FAILURES: {FAILS}" if FAILS else "ALL PASS"))
 sys.exit(1 if FAILS else 0)
