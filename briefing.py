@@ -29,16 +29,17 @@ import json
 import random
 import sys
 
-# Spoken script is TTS input: the name is spelled "Hittin" so it
-# synthesises as "hit-in" (PRONUNCIATION.md). WhatsApp text below
+# Spoken script is TTS input: the name is spelled "Hi-ten" so it
+# synthesises as "hi-ten" / हितेन (PRONUNCIATION.md); if rendering
+# with --language hi, use हितेन for the name instead. WhatsApp text below
 # keeps the normal spelling "Hiten" — never send phonetic to a human.
 GREETINGS = [
-    "Good morning Hittin! Main Corry. Chai ho gayi? Aaj ka din shuru karte hain.",
-    "Subah bakhair Hittin, Corry yahan hai. Kal ka din gaya, aaj fresh start hai.",
-    "Morning Hittin! Corry bol rahi hoon. Aaj ke liye ready ho?",
-    "Hello Hittin, good morning. Main Corry, tumhari subah ki briefing lekar aayi hoon.",
-    "Uth gaye Hittin? Corry here. Aaj kuch bada karte hain.",
-    "Good morning, Hittin. Corry speaking — pehle briefing, phir action.",
+    "Good morning Hi-ten! Main Corry. Chai ho gayi? Aaj ka din shuru karte hain.",
+    "Subah bakhair Hi-ten, Corry yahan hai. Kal ka din gaya, aaj fresh start hai.",
+    "Morning Hi-ten! Corry bol rahi hoon. Aaj ke liye ready ho?",
+    "Hello Hi-ten, good morning. Main Corry, tumhari subah ki briefing lekar aayi hoon.",
+    "Uth gaye Hi-ten? Corry here. Aaj kuch bada karte hain.",
+    "Good morning, Hi-ten. Corry speaking — pehle briefing, phir action.",
 ]
 
 GROUP_INTROS = {
@@ -49,7 +50,7 @@ GROUP_INTROS = {
 }
 DEFAULT_INTRO = "Ek update hai"
 
-QUESTION = "Toh batao Hittin, aaj sabse pehle kya karein?"
+QUESTION = "Toh batao Hi-ten, aaj sabse pehle kya karein?"
 
 
 def spoken_script(data):
