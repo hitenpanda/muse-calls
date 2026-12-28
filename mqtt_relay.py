@@ -6,8 +6,10 @@ polling adds seconds per turn. broker.emqx.io (public EMQX broker) is
 reachable over HTTPS/WSS from both the GitHub runner and the Muse VM,
 so transcripts and reply audio can be pushed instantly:
 
-  corry-relay/<session>/up    runner -> agent  transcript JSON
-  corry-relay/<session>/down  agent  -> runner reply JSON (WAV base64)
+  <namespace>/<session>/up    runner -> agent  transcript JSON
+  <namespace>/<session>/down  agent  -> runner reply JSON (WAV base64)
+Namespace: MQTT_NAMESPACE env (per-owner, ideally unguessable;
+default "muse-calls"). Runner and agent MUST share it.
 
 Topics derive from the session id: use a hard-to-guess session id
 (e.g. out-x7k2p9). The broker is public and unauthenticated, so every
@@ -46,13 +48,15 @@ import time
 import urllib.parse
 import uuid
 
-BROKER = "broker.emqx.io"
+BROKER = os.environ.get("MQTT_BROKER", "broker.emqx.io")
 PORT = 8084
 PATH = "/mqtt"
+NAMESPACE = (os.environ.get("MQTT_NAMESPACE", "").strip()
+             or "muse-calls").strip("/")
 
 
 def topic(session, direction):
-    return f"corry-relay/{session}/{direction}"
+    return f"{NAMESPACE}/{session}/{direction}"
 
 
 def unique_client_id(prefix, session=""):
@@ -60,7 +64,7 @@ def unique_client_id(prefix, session=""):
 
     Two connections with the same client id kick each other off the
     broker in a WS-close reconnect loop (live 2026-12-28 out-xb47m7:
-    turn-2 + turn-3 watchers both used corry-agent-<session>).
+    turn-2 + turn-3 watchers both used agent-<session>).
     Generate ONCE per process/watcher instance and reuse it across
     that instance's reconnects (persistent-session QoS1 queueing
     still works within the instance); never share across instances.
@@ -98,7 +102,7 @@ class MqttRelay:
 
     def __init__(self, client_id=None, timeout=15, clean_session=True):
         self.clean_session = clean_session
-        self.client_id = client_id or f"corry-{uuid.uuid4().hex[:12]}"
+        self.client_id = client_id or f"muse-calls-{uuid.uuid4().hex[:12]}"
         self.timeout = timeout
         self.sock = None
         self._ws_buffer = b""
@@ -123,7 +127,7 @@ class MqttRelay:
             request = (f"CONNECT {BROKER}:{PORT} HTTP/1.1\r\n"
                        f"Host: {BROKER}:{PORT}\r\n"
                        "Proxy-Connection: Keep-Alive\r\n"
-                       "User-Agent: CorryRelay/1.0\r\n\r\n")
+                       "User-Agent: MuseCallsRelay/1.0\r\n\r\n")
             raw.sendall(request.encode())
             response = b""
             while b"\r\n\r\n" not in response:
