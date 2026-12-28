@@ -336,13 +336,17 @@ def main():
     parser.add_argument("--language", default="en")
     parser.add_argument("--hold", action="store_true",
                         help="long-work signal: extend reply deadline "
-                             "(300s cap) only; filler ~5s once, music "
-                             "at 8s with no announcement (runner)")
+                             "(300s cap) only; live calm-wait line "
+                             "once, then music at 10.5s (runner)")
     parser.add_argument("--allow-replay", action="store_true",
                         help="re-surface an already handled turn")
     parser.add_argument("--allow-stale", action="store_true",
                         help="send even if a newer turn arrived / "
                              "turn is partial (deliberate override)")
+    parser.add_argument("--interim", action="store_true",
+                        help="live calm-wait line (language-matched) "
+                             "before hold music; not the reply, "
+                             "turn stays open")
     parser.add_argument("--end-call", action="store_true",
                         help="hang up after this reply plays "
                              "(goodbye+task ack / screening close)")
@@ -380,8 +384,9 @@ def main():
         stats = send_streaming_reply(
             args.session, args.turn, args.text, args.language,
             wav_out=f"reply-{args.session}-{args.turn}.wav",
-            use_github=not args.no_github, end_call=args.end_call,
-            allow_stale=args.allow_stale)
+            use_github=not args.no_github and not args.interim,
+            end_call=args.end_call,
+            allow_stale=args.allow_stale, interim=args.interim)
         print(f"streamed reply turn {args.turn}: {stats}")
         return 3 if stats.get("stale_aborted") else 0
     if args.send_reply:
