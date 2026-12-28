@@ -19,11 +19,17 @@ line instead of raising, so the call never stalls on an exception.
 """
 import datetime
 import json
+import os
 import re
 import subprocess
 import sys
-IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30),
-                        "IST")  # Asia/Calcutta, no DST; tzdata absent on VM
+
+_TZ_OFFSET_MIN = int(os.environ.get("LOCAL_TZ_OFFSET_MIN", "330"))
+_TZ_LABEL = os.environ.get("LOCAL_TZ_LABEL", "IST")
+LOCAL_TZ = datetime.timezone(datetime.timedelta(minutes=_TZ_OFFSET_MIN), _TZ_LABEL)
+USAGE_CMD = os.environ.get("USAGE_STATUS_CMD", "subscription-status")
+GWS_CLI = os.environ.get("HATCH_GWS_CLI", "/opt/hatch/bin/hatch_gws_cli")
+AGENT_NAME = os.environ.get("AGENT_NAME", "").strip() or "Muse"
 
 TIMEOUT = 4.5  # seconds, hard cap per check
 
@@ -34,7 +40,7 @@ def run(cmd):
 
 
 def check_usage():
-    out = run(["subscription-status", "status"])
+    out = run([USAGE_CMD, "status"])
     m = re.search(r"Usage:\s*(\d+)%", out)
     reset = re.search(r"resets\s+(.+)", out)
     if not m:
@@ -42,8 +48,8 @@ def check_usage():
     used = int(m.group(1))
     left = 100 - used
     reset_txt = reset.group(1).strip() if reset else ""
-    en = f"Muse usage is {used} percent, {left} percent left"
-    hi = f"Muse usage {used} percent hai, {left} percent bacha hai"
+    en = f"{AGENT_NAME} usage is {used} percent, {left} percent left"
+    hi = f"{AGENT_NAME} usage {used} percent hai, {left} percent bacha hai"
     if reset_txt:
         en += f", resets {reset_txt}"
         hi += f", reset {reset_txt} par"
@@ -51,15 +57,15 @@ def check_usage():
 
 
 def check_time():
-    now = datetime.datetime.now(IST)
+    now = datetime.datetime.now(LOCAL_TZ)
     clock = now.strftime("%I:%M %p").lstrip("0")
     day = now.strftime("%A, %d %B")
-    return (f"It's {clock} IST, {day}.",
+    return (f"It's {clock} {_TZ_LABEL}, {day}.",
             f"Abhi {clock} baje hain, {day}.")
 
 
 def check_gmail(query):
-    cmd = ["/opt/hatch/bin/hatch_gws_cli", "gmail", "+triage",
+    cmd = [GWS_CLI, "gmail", "+triage",
            "--max", "5", "--format", "json"]
     if query:
         cmd += ["--query", query]

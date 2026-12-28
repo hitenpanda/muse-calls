@@ -331,6 +331,8 @@ class TurnCollector:
         """Returns True if payload was accepted (ready or pending)."""
         if not isinstance(payload, dict):
             return False
+        if payload.get("type") in ("status", "filler_needed", "dial_ack"):
+            return False
         turn = payload.get("turn")
         if not isinstance(turn, int) or turn < self.min_turn:
             return False

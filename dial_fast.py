@@ -28,6 +28,7 @@ registration). The agent's reply loop owns that rule.
 """
 import argparse
 import json
+import os
 import secrets
 import subprocess
 import sys
@@ -37,19 +38,24 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mqtt_crypto  # noqa: E402
-from mqtt_relay import MqttRelay, topic, unique_client_id  # noqa: E402
+from mqtt_relay import (MqttRelay, control_topic, query_control,
+                        topic, unique_client_id)  # noqa: E402
 from watcher_contract import ensure_key_cache_perms  # noqa: E402
 
-GITHUB_CALLS = (Path.home() / "workspace/custom-connectors/"
-                "custom.github-actions-calls/bin/github_calls.py")
-# Listener wait window is 1500s from announcement and the
-# successor announces before it expires, so an announcement
-# older than this means dead / in-call / chain broken: skip the
-# warm attempt and dispatch immediately instead of burning 8s.
-STALE_ANNOUNCE_SECONDS = 28 * 60
+GITHUB_CALLS = Path(os.environ.get(
+    "GITHUB_CALLS_HELPER",
+    Path.home() / "workspace/custom-connectors/"
+    "custom.github-actions-calls/bin/github_calls.py"))
+# Listener heartbeat refreshes every ~60s (relay.py), so an
+# announcement older than 90s means dead / stalled / chain gap:
+# skip the warm attempt immediately instead of burning ack wait.
+STALE_ANNOUNCE_SECONDS = int(
+    os.environ.get("DIAL_STALE_ANNOUNCE_S", "90"))
 
 
 def gh_get(path):
+    if not GITHUB_CALLS.exists():
+        return None
     try:
         out = subprocess.run(
             [sys.executable, str(GITHUB_CALLS), "get-file", path],
@@ -62,31 +68,58 @@ def gh_get(path):
     return None
 
 
-def current_listener(now=None):
-    """(listener_session, announced_epoch) or (None, announced)
-    when missing/stale. Same file watch_listener.py follows."""
-    text = gh_get("relay/current-session.txt")
-    if not text:
+def _current_listener_mqtt(key, now=None, timeout=2.0):
+    """Live encrypted discovery via <ns>/listener/discover (+ retained
+    <ns>/listener/current if broker keeps retained messages)."""
+    if not key:
         return None, None
-    lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
-    if not lines:
+    data = query_control("discover", "who_is_listening", key,
+                         timeout=timeout, retained_name="current")
+    if not isinstance(data, dict) or not data.get("session"):
         return None, None
     announced = None
-    if len(lines) > 1:
-        try:
-            announced = float(lines[1])
-        except ValueError:
-            announced = None
+    try:
+        announced = float(data["ts"]) if data.get("ts") is not None else None
+    except (TypeError, ValueError):
+        announced = None
     if announced is not None and \
             (now or time.time()) - announced > STALE_ANNOUNCE_SECONDS:
         return None, announced
-    return lines[0], announced
+    return str(data["session"]), announced
+
+
+def current_listener(now=None, key=None):
+    """(listener_session, announced_epoch) or (None, announced)
+    when missing/stale. Checks retained encrypted MQTT first
+    (single-repo), then legacy PRIVATE_REPO helper if configured."""
+    if key is None:
+        key = mqtt_crypto.load_key_agent()
+    sess, announced = _current_listener_mqtt(key, now=now)
+    if sess is not None:
+        return sess, announced
+    text = gh_get("relay/current-session.txt")
+    if not text:
+        return None, announced
+    lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+    if not lines:
+        return None, announced
+    gh_announced = None
+    if len(lines) > 1:
+        try:
+            gh_announced = float(lines[1])
+        except ValueError:
+            gh_announced = None
+    if gh_announced is not None and \
+            (now or time.time()) - gh_announced > STALE_ANNOUNCE_SECONDS:
+        return None, gh_announced
+    return lines[0], gh_announced
 
 
 def build_request(session, greeting_url, max_seconds, ack_timeout,
-                  now=None, request_id=None):
+                  now=None, request_id=None, greeting_text="",
+                  greeting_language="en"):
     now = time.time() if now is None else now
-    return {
+    req = {
         "type": "dial_request",
         "request_id": request_id or f"dial-{secrets.token_hex(6)}",
         "session": session,
@@ -100,6 +133,11 @@ def build_request(session, greeting_url, max_seconds, ack_timeout,
         # so expiry is conservative, never late.
         "expires_ts": now + ack_timeout,
     }
+    if greeting_text:
+        req["greeting_text"] = str(greeting_text).strip()[:300]
+        req["greeting_language"] = (
+            "hi" if greeting_language == "hi" else "en")
+    return req
 
 
 class AckWaiter:
@@ -138,9 +176,10 @@ class AckWaiter:
 
 
 def try_warm(session, greeting_url, max_seconds, ack_timeout,
-             listener_session=None):
+             listener_session=None, greeting_text="",
+             greeting_language="en"):
     """(ok, detail_dict). Publishes the dial request, republishes
-    once at ~3s (same request_id; listener dedupes), waits ack."""
+    once at ~2s (same request_id; listener dedupes), waits ack."""
     started = time.time()
     ensure_key_cache_perms()
     key = mqtt_crypto.load_key_agent()
@@ -160,7 +199,8 @@ def try_warm(session, greeting_url, max_seconds, ack_timeout,
         lookup_thread = threading.Thread(target=_lookup, daemon=True)
         lookup_thread.start()
     request = build_request(session, greeting_url, max_seconds,
-                            ack_timeout)
+                            ack_timeout, greeting_text=greeting_text,
+                            greeting_language=greeting_language)
     waiter = AckWaiter(request["request_id"], session, key)
     wire = mqtt_crypto.wrap(request, key=key)
     mqtt = None
@@ -186,14 +226,24 @@ def try_warm(session, greeting_url, max_seconds, ack_timeout,
         deadline = started + ack_timeout
         republished = False
         while time.time() < deadline:
-            if waiter.acked.wait(timeout=0.25):
+            if waiter.acked.wait(timeout=0.2):
+                ack_status = (waiter.ack or {}).get("status")
+                if ack_status == "in-call":
+                    # Listener is busy: fall back immediately
+                    # instead of burning wait or double-ringing.
+                    return False, {
+                        "reason": "listener_in_call",
+                        "listener_session": listener_session,
+                        "request_id": request["request_id"],
+                        "ack_status": ack_status,
+                        "ack_s": round(time.time() - started, 2)}
                 return True, {
                     "listener_session": listener_session,
                     "request_id": request["request_id"],
-                    "ack_status": (waiter.ack or {}).get("status"),
+                    "ack_status": ack_status,
                     "ack_s": round(time.time() - started, 2),
                     "publish_s": round(published_s, 2)}
-            if not republished and time.time() - started >= 3.0:
+            if not republished and time.time() - started >= min(2.0, ack_timeout / 2):
                 republished = True
                 try:
                     mqtt.publish_json(
@@ -215,22 +265,61 @@ def try_warm(session, greeting_url, max_seconds, ack_timeout,
 
 def fallback_dispatch(session, greeting_url, max_seconds,
                       wait_seconds):
-    """Old route: fresh runner via workflow dispatch (github_calls
-    refuses a second concurrent call-relay run with 409)."""
+    """Old route: fresh runner via workflow dispatch. Uses the legacy
+    GITHUB_CALLS helper when present, else calls GitHub's Actions REST
+    API directly using GITHUB_TOKEN + GITHUB_REPOSITORY (plug-and-play)."""
     started = time.time()
+    if GITHUB_CALLS.exists():
+        try:
+            out = subprocess.run(
+                [sys.executable, str(GITHUB_CALLS), "dispatch",
+                 "call-relay", greeting_url or "", str(max_seconds),
+                 str(wait_seconds), "", session],
+                capture_output=True, text=True, timeout=60).stdout
+            data = json.loads(out)
+        except Exception as exc:  # noqa: BLE001
+            return False, {"reason": f"dispatch_{type(exc).__name__}"}
+        ok = data.get("status") == 204
+        return ok, {"dispatch_status": data.get("status"),
+                    "dispatch_message": data.get("message"),
+                    "dispatch_s": round(time.time() - started, 2)}
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if not repo or not token:
+        return False, {"reason": "no_dispatch_credentials"}
+    import urllib.error
+    import urllib.request
+    workflow = os.environ.get("CALL_WORKFLOW_FILE", "call.yml")
+    ref = os.environ.get("GITHUB_REF_NAME", "main")
+    body = json.dumps({
+        "ref": ref,
+        "inputs": {
+            "mode": "call-relay",
+            "session": session,
+            "greeting_url": greeting_url or "",
+            "max_seconds": str(max_seconds),
+            "wait_seconds": str(wait_seconds),
+        }}).encode()
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/actions/workflows/"
+        f"{workflow}/dispatches",
+        data=body, method="POST")
+    req.add_header("Authorization", f"Bearer {token}")
+    req.add_header("Accept", "application/vnd.github+json")
+    req.add_header("X-GitHub-Api-Version", "2022-11-28")
+    req.add_header("Content-Type", "application/json")
     try:
-        out = subprocess.run(
-            [sys.executable, str(GITHUB_CALLS), "dispatch",
-             "call-relay", greeting_url or "", str(max_seconds),
-             str(wait_seconds), "", session],
-            capture_output=True, text=True, timeout=60).stdout
-        data = json.loads(out)
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            status = resp.status
+            msg = ""
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        msg = exc.reason
     except Exception as exc:  # noqa: BLE001
         return False, {"reason": f"dispatch_{type(exc).__name__}"}
-    ok = data.get("status") == 204
-    return ok, {"dispatch_status": data.get("status"),
-                "dispatch_message": data.get("message"),
-                "dispatch_s": round(time.time() - started, 2)}
+    return status == 204, {"dispatch_status": status,
+                           "dispatch_message": msg,
+                           "dispatch_s": round(time.time() - started, 2)}
 
 
 def main():
@@ -241,7 +330,13 @@ def main():
                              "relay/<session>/greeting.wav or https URL")
     parser.add_argument("--max-seconds", type=int, default=900)
     parser.add_argument("--wait-seconds", type=int, default=900)
-    parser.add_argument("--ack-timeout", type=float, default=8.0)
+    parser.add_argument("--ack-timeout", type=float, default=4.0)
+    parser.add_argument("--greeting-text", default="",
+                        help="agent-composed live greeting line "
+                             "(sent encrypted over MQTT; spoken "
+                             "live via TTS at pickup, zero .wav)")
+    parser.add_argument("--greeting-language", default="en",
+                        choices=["en", "hi"])
     parser.add_argument("--no-fallback", action="store_true",
                         help="warm route only (tests / deliberate)")
     parser.add_argument("--listener-session", default=None,
@@ -251,7 +346,9 @@ def main():
     started = time.time()
     ok, detail = try_warm(args.session, args.greeting_url,
                           args.max_seconds, args.ack_timeout,
-                          listener_session=args.listener_session)
+                          listener_session=args.listener_session,
+                          greeting_text=args.greeting_text,
+                          greeting_language=args.greeting_language)
     if ok:
         print(json.dumps({"route": "warm", "session": args.session,
                           "total_s": round(time.time() - started, 2),

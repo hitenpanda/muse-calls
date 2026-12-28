@@ -44,7 +44,6 @@ import argparse
 import json
 import os
 import re
-import resource
 import struct
 import subprocess
 import sys
@@ -101,7 +100,7 @@ CORPUS = [
                "karke meeting ka time fix karna hai, kyunki festival "
                "ke liye paisa time par nahi aaya toh problem ho "
                "jayegi. Aur haan, train ki ticket bhi dekh lena, "
-               "Kolkata se Chandigarh wali, kyunki ghar jaane ka plan "
+               "City A se City B wali, kyunki ghar jaane ka plan "
                "agle hafte ka hai. Aur kal ki meeting se pehle mujhe "
                "saari details ek saath chahiye, taaki main bina ruke "
                "kaam shuru kar sakun aur koi confusion na rahe. Ye sab "
@@ -128,7 +127,7 @@ def generate_corpus(corpus_dir):
     (runner fallback -- different voice, numbers not comparable)."""
     import numpy as np
     corpus_dir.mkdir(parents=True, exist_ok=True)
-    tts = "/opt/hatch/bin/tts"
+    tts = os.environ.get("TTS_CMD", "/opt/hatch/bin/tts")
     manifest = []
     for item in CORPUS:
         out = corpus_dir / f"{item['id']}.wav"
@@ -284,11 +283,16 @@ def _dir_mb(path):
 class WhisperEngine(Engine):
     licence = "MIT (faster-whisper + Whisper weights)"
 
-    def __init__(self, model, rescue=None):
+    def __init__(self, model, rescue=None, language="en", beam=1,
+                 prompt="", label=None):
         self.model_name = model
         self.rescue_name = rescue
-        self.name = (f"whisper-{model}" +
-                     (f"+{rescue}-rescue" if rescue else ""))
+        self.language = language
+        self.beam = beam
+        self.prompt = prompt
+        self.name = label or (
+            f"whisper-{model}"
+            + (f"+{rescue}-rescue" if rescue else ""))
 
     def _load_one(self, name):
         from faster_whisper import WhisperModel
@@ -312,9 +316,14 @@ class WhisperEngine(Engine):
         self.download_mb = mb or None
 
     def _decode(self, model, audio):
-        segments, _info = model.transcribe(
-            audio, beam_size=1, condition_on_previous_text=False,
-            language="en", without_timestamps=True, temperature=0.0)
+        kw = dict(beam_size=self.beam, condition_on_previous_text=False,
+                  language=(None if self.language == "auto"
+                            else self.language),
+                  without_timestamps=True, temperature=0.0,
+                  no_repeat_ngram_size=3, no_speech_threshold=0.6)
+        if self.prompt:
+            kw["initial_prompt"] = self.prompt
+        segments, _info = model.transcribe(audio, **kw)
         parts, logprobs = [], []
         for seg in segments:
             parts.append(seg.text.strip())
@@ -472,7 +481,14 @@ class ParakeetEngine(Engine):
 
 ENGINES = {
     "whisper-base": lambda: WhisperEngine("base"),
+    "whisper-base-auto": lambda: WhisperEngine(
+        "base", language="auto", beam=2, label="whisper-base-auto"),
+    "whisper-base-beam2-noprompt": lambda: WhisperEngine(
+        "base", language="en", beam=2,
+        label="whisper-base-beam2-noprompt"),
     "whisper-small": lambda: WhisperEngine("small"),
+    "whisper-small-auto": lambda: WhisperEngine(
+        "small", language="auto", beam=2, label="whisper-small-auto"),
     "whisper-base+small-rescue": lambda: WhisperEngine("base", "small"),
     "sherpa-zipformer-en-int8": SherpaZipformerEngine,
     "moonshine-tiny-quantized": lambda: MoonshineEngine("tiny"),
@@ -579,6 +595,7 @@ class RtpPacer:
 
 
 def run_one(engine_name, corpus_dir):
+    import resource
     manifest = json.loads((corpus_dir / "manifest.json").read_text())
     engine = ENGINES[engine_name]()
     rss0 = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024

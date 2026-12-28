@@ -208,8 +208,9 @@ class _SpeexEngine:
         lib.speex_echo_ctl(ctypes.c_void_p(self._st), 24,
                            ctypes.byref(rate))  # SET_SAMPLING_RATE
         self._pp = lib.speex_preprocess_state_init(FRAME // 2, RATE)
-        # denoise on, AGC off (levels must stay comparable), VAD on
-        # (prob used only as a hint), strong residual echo suppression.
+        # denoise off (pending A/B benchmark), AGC off (levels must
+        # stay comparable), VAD on (prob used only as a hint),
+        # residual echo suppression -25 dB.
         for req, val in ((0, 0), (2, 0), (4, 1), (20, -25), (22, 0)):
             v = ctypes.c_int(val)
             lib.speex_preprocess_ctl(ctypes.c_void_p(self._pp), req,

@@ -21,3 +21,10 @@ voice-samples-final/
 .env
 *.key
 conversation.jsonl
+# Local tests and personal agent handover docs (keep fork plug-and-play)
+test_*.py
+COREY-GUIDE.md
+CODING-AGENT-SYSTEM-PROMPT.md
+SYSTEM-PROMPT.md
+*.egg-info/
+dist/

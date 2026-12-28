@@ -82,19 +82,23 @@ def detect(messages, seen, now=None):
         session = "out-" + "".join(
             secrets.choice(string.ascii_lowercase + string.digits)
             for _ in range(6))
+        owner_tts = (os.environ.get("OWNER_TTS_NAME_HI", "").strip()
+                     or os.environ.get("OWNER_TTS_NAME", "").strip()
+                     or os.environ.get("OWNER_NAME", "").strip())
+        greeting_line = (
+            (f"{owner_tts}, " if owner_tts else "")
+            + f"{sharer} ne ek Google Sheet share ki hai: "
+            f"{title}. Main sheet abhi kholi nahi hai. "
+            "Batao, is par kya karna hai?")
         new.append({
             "id": mid, "title": title, "sharer": sharer, "subject": subject,
             "session": session,
             "dispatch_command": (
-                "python3 ~/workspace/custom-connectors/"
-                "custom.github-actions-calls/bin/github_calls.py "
-                f'dispatch call-relay "" 900 900 "" {session}'),
-            "watcher_command": (
-                f"python3 ~/workspace/linphone-calling/watch_turn.py {session} 1"),
-            "spoken_line": (
-                f"Hi-ten, {sharer} ne ek Google Sheet share ki hai: "  # TTS spelling: "hi-ten" (हितेन)
-                f"{title}. Main sheet abhi kholi nahi hai. "
-                "Batao, is par kya karna hai?"),
+                f'python3 dial_fast.py {session} '
+                f'--greeting-text "{greeting_line}" '
+                '--greeting-language hi'),
+            "watcher_command": f"python3 watch_turn.py {session} 1",
+            "spoken_line": greeting_line,
         })
         recent_titles.add(title.lower())
         seen_ids.add(mid)
@@ -141,8 +145,8 @@ def self_test():
     assert "duplicate message id" in reasons["fix004"], reasons
     assert "not a Drive share sender" in reasons["fix005"], reasons
     for s in result["new_shares"]:
-        assert s["dispatch_command"].endswith(s["session"])
-        assert "call-relay" in s["dispatch_command"]
+        assert s["session"] in s["dispatch_command"]
+        assert "dial_fast.py" in s["dispatch_command"]
     # second pass with committed state: nothing new (full dedupe)
     seen2 = seen + [{"id": s["id"], "title": s["title"], "ts": time.time()}
                     for s in result["new_shares"]]

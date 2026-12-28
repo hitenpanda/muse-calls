@@ -59,6 +59,118 @@ def topic(session, direction):
     return f"{NAMESPACE}/{session}/{direction}"
 
 
+def control_topic(name):
+    """Per-fork listener control topic (e.g. 'current', 'chain')."""
+    return f"{NAMESPACE}/listener/{name}"
+
+
+def query_control(discover_name, query_type, key, timeout=2.0,
+                  retained_name=None, mqtt=None):
+    """Live encrypted request/reply discovery over MQTT.
+
+    Public EMQX (broker.emqx.io) drops retained messages for late
+    subscribers (proven live 2026-12-28). Publishing an encrypted
+    query on <ns>/listener/<discover_name> gets a live reply from
+    the active listener in ~1 RTT (~275ms) AND still listens for
+    retained <ns>/listener/<retained_name> on brokers that keep it.
+    Returns decrypted dict or None.
+    """
+    import mqtt_crypto
+    if not key:
+        return None
+    nonce = uuid.uuid4().hex[:12]
+    reply_topic = f"{NAMESPACE}/reply-{uuid.uuid4().hex[:10]}"
+    ev = threading.Event()
+    result = []
+    owns_mqtt = mqtt is None
+
+    def _accept(payload, expected_nonce=None):
+        if not payload or ev.is_set():
+            return
+        try:
+            data = mqtt_crypto.unwrap(json.loads(payload.decode()), key=key)
+        except Exception:  # noqa: BLE001
+            return
+        if not isinstance(data, dict):
+            return
+        if expected_nonce is not None and data.get("nonce") != expected_nonce:
+            return
+        result.append(data)
+        ev.set()
+
+    try:
+        if owns_mqtt:
+            mqtt = MqttRelay(client_id=unique_client_id("muse-disc"),
+                             clean_session=True).connect()
+        mqtt.subscribe(reply_topic, lambda p, r=False: _accept(p, nonce), qos=1)
+        if retained_name:
+            mqtt.subscribe(control_topic(retained_name),
+                           lambda p, r=False: _accept(p, None), qos=1)
+        wire = mqtt_crypto.wrap({
+            "type": query_type,
+            "reply_topic": reply_topic,
+            "nonce": nonce,
+            "sent_ts": time.time(),
+        }, key=key)
+        mqtt.publish_json(control_topic(discover_name), wire,
+                          retain=False, qos=1, wait_ack=True)
+        ev.wait(timeout=timeout)
+        return result[0] if result else None
+    except Exception:  # noqa: BLE001 - caller falls back
+        return None
+    finally:
+        if owns_mqtt and mqtt is not None:
+            mqtt.close()
+
+
+def fetch_retained(topic_name, timeout=2.0, client_id_prefix="muse-peek"):
+    """Return retained payload bytes for `topic_name` or None."""
+    got = []
+    ev = threading.Event()
+    mqtt = None
+    try:
+        mqtt = MqttRelay(client_id=unique_client_id(client_id_prefix),
+                         clean_session=True).connect()
+        def _cb(payload, retained=False):
+            if payload and not ev.is_set():
+                got.append(payload)
+                ev.set()
+        mqtt.subscribe(topic_name, _cb, qos=1)
+        ev.wait(timeout=timeout)
+        return got[0] if got else None
+    except Exception:  # noqa: BLE001 - caller falls back
+        return None
+    finally:
+        if mqtt is not None:
+            mqtt.close()
+
+
+def probe_rtt(runs=5, timeout=5.0):
+    """Measure same-clock broker round-trip RTT (ms) to separate
+    network transit from agent-vs-runner clock skew."""
+    probe_topic = f"{NAMESPACE}/probe-{uuid.uuid4().hex[:10]}"
+    mqtt = MqttRelay(client_id=unique_client_id("muse-rtt"),
+                     clean_session=True).connect()
+    try:
+        ev = threading.Event()
+        rx = []
+        mqtt.subscribe(probe_topic, lambda p, r=False: (
+            rx.append(time.perf_counter()), ev.set()), qos=0)
+        time.sleep(0.5)
+        rtts_ms = []
+        for _ in range(runs):
+            ev.clear()
+            rx.clear()
+            t0 = time.perf_counter()
+            mqtt.publish_json(probe_topic, {"t": t0}, retain=False, qos=0)
+            if ev.wait(timeout=timeout) and rx:
+                rtts_ms.append(round((rx[0] - t0) * 1000, 1))
+            time.sleep(0.15)
+        return rtts_ms
+    finally:
+        mqtt.close()
+
+
 def unique_client_id(prefix, session=""):
     """Per-PROCESS unique MQTT client id.
 
@@ -452,3 +564,17 @@ class MqttRelay:
             self.sock.close()
         except (OSError, AttributeError):
             pass
+
+
+if __name__ == "__main__":
+    if "--probe-rtt" in sys.argv:
+        rtts = probe_rtt()
+        if not rtts:
+            print("RTT probe: no replies", file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps({
+            "broker": BROKER,
+            "rtts_ms": rtts,
+            "median_ms": sorted(rtts)[len(rtts) // 2],
+            "estimated_one_way_ms": round(
+                sorted(rtts)[len(rtts) // 2] / 2.0, 1)}))

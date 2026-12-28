@@ -57,10 +57,11 @@ you supply in your fork (see `SETUP.md`).
 
 Key properties:
 
-- **Single public repo.** All runner and agent-side code lives here.
-  Per-call state (transcripts, status, replies, keys) never does: it
-  moves over MQTT encrypted with a per-fork key (`MQTT_KEY_HEX`), or
-  stays on the agent machine.
+- **Single public repo (plug-and-play).** All runner and agent-side
+  code lives here — no companion private repo required. Per-call state
+  (transcripts, status, replies, listener heartbeats) moves over MQTT
+  encrypted with a per-fork key (`MQTT_KEY_HEX`), or stays on the agent
+  machine. Legacy `PRIVATE_REPO` fallback remains optional.
 - **The runner is dumb on purpose.** SIP + media + STT only. All
   intelligence, memory, tools and judgement stay with your agent. There
   is deliberately no small in-call LLM and no substitute voice.
@@ -109,8 +110,7 @@ Key properties:
    `SIP_ALLOWLIST`; vars `OWNER_NAME`, `AGENT_NAME`, `MQTT_NAMESPACE`, …).
 4. Enable Actions workflows in your fork and start the listener chain.
 5. Point your agent at `CALLME.md` (the agent playbook) and
-   `SYSTEM-PROMPT.md` (the full coding-agent system prompt: requirements,
-   architecture, known breakages, acceptance criteria).
+   `SYSTEM-PROMPT.md` (the full coding-agent specification).
 
 Full step-by-step: **`SETUP.md`**. Agent procedure: **`CALLME.md`**.
 Deep specification and repair history: **`SYSTEM-PROMPT.md`**.

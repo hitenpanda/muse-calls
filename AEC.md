@@ -15,8 +15,8 @@ replaced (when AEC is available) by cancellation + evidence.
   1. **SpeexDSP via ctypes** (`libspeexdsp.so.1`, BSD-3-Clause Xiph,
      tested 1.2.1-1ubuntu3; workflow installs `libspeexdsp1`):
      MDF adaptive filter, 200ms tail + `speex_preprocess` residual
-     echo suppression (denoise/AGC off, echo-suppress -35dB,
-     active -8dB).
+     echo suppression (denoise/AGC off, VAD on, echo-suppress -25dB,
+     active 0dB).
   2. **None** (`CORRY_AEC=off`, no numpy, lib load failure): legacy
      RMS>900 barge-in gate, `TIMING ... aec_available=0 aec_engine=none`
      in relay codec/config/listening logs. Calls never die for AEC.

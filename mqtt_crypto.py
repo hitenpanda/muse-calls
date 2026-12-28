@@ -148,17 +148,20 @@ def load_key_agent(force=False):
                 return key
     except OSError:
         pass
-    helper = (Path.home() / "workspace/custom-connectors/"
-              "custom.github-actions-calls/bin/github_calls.py")
-    try:
-        out = subprocess.run(
-            [sys.executable, str(helper), "get-file", KEY_REPO_PATH],
-            capture_output=True, text=True, timeout=30).stdout
-        data = json.loads(out)
-        if data.get("status") == 200:
-            key = parse_key_hex(data.get("text", ""))
-    except Exception:  # noqa: BLE001
-        key = None
+    helper = Path(os.environ.get(
+        "GITHUB_CALLS_HELPER",
+        Path.home() / "workspace/custom-connectors/"
+        "custom.github-actions-calls/bin/github_calls.py"))
+    if helper.exists():
+        try:
+            out = subprocess.run(
+                [sys.executable, str(helper), "get-file", KEY_REPO_PATH],
+                capture_output=True, text=True, timeout=30).stdout
+            data = json.loads(out)
+            if data.get("status") == 200:
+                key = parse_key_hex(data.get("text", ""))
+        except Exception:  # noqa: BLE001
+            key = None
     if key:
         _key = key
         try:

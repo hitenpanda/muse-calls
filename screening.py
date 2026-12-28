@@ -171,7 +171,7 @@ _DELIVERY = re.compile(
     r"amazon|flipkart|blinkit|gate par|gate pe|bahar khada|"
     r"address par pahuncha|otp.*delivery)\b", re.I)
 _UNIVERSITY = re.compile(
-    r"\b(university|college|chandigarh university|admission|fees?|"
+    r"\b(university|college|admission|fees?|"
     r"semester|exam|hostel|department|faculty|registrar|scholarship|"
     r"placement cell|attendance)\b", re.I)
 _FRIEND = re.compile(
@@ -193,9 +193,10 @@ _PRIVATE_ASK = re.compile(
     r"timetable|class kab|otp|password|pin|account number|"
     r"bank|fees? (kitni|balance|due|paid)|uid|student id|"
     r"phone number (do|batao|share)|location)\b", re.I)
+_OWNER_ALT = f"|{re.escape(OWNER_NAME)} (ho|hai) kya|is this {re.escape(OWNER_NAME)}" if OWNER_NAME else ""
 _IDENTITY_ASK = re.compile(
-    r"(are you (a )?(human|robot|ai|real)|tum kaun|aap kaun|"
-    r"hiten (ho|hai) kya|is this hiten|bot ho|machine ho)", re.I)
+    rf"(are you (a )?(human|robot|ai|real)|tum kaun|aap kaun|"
+    rf"bot ho|machine ho{_OWNER_ALT})", re.I)
 _RECORDING_ASK = re.compile(
     r"(record(ing|ed)?|transcri|call record ho)", re.I)
 _CALLBACK_NUM = re.compile(r"(\+?\d[\d\s\-]{8,}\d)")
@@ -271,11 +272,12 @@ def approved_answer(policy, caller_text):
     return None
 
 
+_OWNER_AGREES = f"|{re.escape(OWNER_NAME)} agrees" if OWNER_NAME else ""
 _COMMITMENT = re.compile(
-    r"\b(will pay|pay kar|payment kar|meeting (confirm|fix)|"
-    r"(meeting|appointment) (is )?confirm(ed)?|confirm(ed)? (meeting|appointment)|deadline (accept|agree)|"
-    r"he agrees|hiten agrees|haan kar dega|pakka kar dega|"
-    r"book kar diya|order kar diya)\b", re.I)
+    rf"\b(will pay|pay kar|payment kar|meeting (confirm|fix)|"
+    rf"(meeting|appointment) (is )?confirm(ed)?|confirm(ed)? (meeting|appointment)|deadline (accept|agree)|"
+    rf"he agrees|haan kar dega|pakka kar dega|"
+    rf"book kar diya|order kar diya{_OWNER_AGREES})\b", re.I)
 _PRIVATE_LEAK = re.compile(
     r"\b(otp is|password is|account number is|address is|"
     r"rehta hai|room number|uid is|fees? (is|hai) (rs|₹|\d))\b", re.I)
@@ -333,7 +335,7 @@ class ScreeningSession:
         greeting = GREETINGS[lang][greeting_variant % len(GREETINGS[lang])]
         self.greeting = greeting
         self.greeting_wav = GREETING_WAVS[(lang, greeting_variant % 2)]
-        self.transcript.append(("corry", greeting))
+        self.transcript.append(("agent", greeting))
 
     # -- helpers -----------------------------------------------------
     def next_ack(self):
@@ -347,7 +349,7 @@ class ScreeningSession:
         if not ok:  # templates should never trip this; belt & braces
             self.boundary_hits.append(f"blocked own reply: {reasons}")
             text = REFUSAL[self.lang]
-        self.transcript.append(("corry", text))
+        self.transcript.append(("agent", text))
         return text
 
     def _close(self, classification, outcome, extra=None):
@@ -470,11 +472,12 @@ class ScreeningSession:
         if s["boundary_hits"]:
             lines.append(f"⚠️ Boundary held: {'; '.join(s['boundary_hits'])}")
         lines.append("Full transcript attached below.")
-        lines.append("— {agent}")
+        lines.append(f"— {AGENT_NAME}")
         lines.append("")
         lines.append("Transcript:")
         for speaker, text in s["transcript"]:
-            lines.append(f"{'{agent}' if speaker == 'corry' else 'Caller'}: {text}")
+            label = AGENT_NAME if speaker == "agent" else "Caller"
+            lines.append(f"{label}: {text}")
         return "\n".join(lines)
 
 
@@ -506,7 +509,3 @@ def is_owner(caller_uri, owner_uris=None):
 
     caller = norm(caller_uri)
     return bool(caller) and caller in {norm(u) for u in owner_uris}
-
-
-# Back-compat alias (old name; no username is baked in any more).
-is_hiten = is_owner

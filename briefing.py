@@ -37,6 +37,7 @@ import sys
 OWNER_TTS_NAME = (os.environ.get("OWNER_TTS_NAME", "").strip()
                   or os.environ.get("OWNER_NAME", "").strip())
 AGENT_NAME = os.environ.get("AGENT_NAME", "").strip() or "Muse"
+NOTIFY_CHANNEL = os.environ.get("NOTIFY_CHANNEL", "chat").strip() or "chat"
 
 
 def _render(text):
@@ -88,19 +89,19 @@ def spoken_script(data):
             intro = GROUP_INTROS.get(group, DEFAULT_INTRO)
             lines.append(f"{intro}: " + "; ".join(texts) + ".")
         if len(items) > 4:
-            lines.append(f"Aur {len(items) - 4} chhoti updates WhatsApp par bhej di hain.")
+            lines.append(f"Aur {len(items) - 4} chhoti updates {NOTIFY_CHANNEL} par bhej di hain.")
 
     used = data.get("usage_percent_used")
     if used is not None:
         left = 100 - used
         reset = data.get("usage_reset")
-        line = f"Muse usage sirf {used} percent hai, {left} percent bacha hai"
+        line = f"{AGENT_NAME} usage sirf {used} percent hai, {left} percent bacha hai"
         if reset:
             line += f", reset {reset} par"
         lines.append(line + ".")
 
     if data.get("reel_url"):
-        lines.append("Aur haan, aaj ki reel dekhna mat bhoolna — link WhatsApp par hai. "
+        lines.append(f"Aur haan, aaj ki reel dekhna mat bhoolna — link {NOTIFY_CHANNEL} par hai. "
                      "Dekh kar 'watched' reply kar dena.")
 
     lines.append(QUESTION)
@@ -123,7 +124,7 @@ def whatsapp_text(data):
             lines.append(f"• {it['text']}")
     used = data.get("usage_percent_used")
     if used is not None:
-        line = f"\nClaude usage: {used}% used, {100 - used}% left"
+        line = f"\n{AGENT_NAME} usage: {used}% used, {100 - used}% left"
         if data.get("usage_reset"):
             line += f" (reset {data['usage_reset']})"
         lines.append(line)
@@ -137,9 +138,9 @@ SAMPLE = {
     "date_label": "Monday, 28 December",
     "items": [
         {"group": "University", "text": "Semester fee ki last date kal hai, online portal se bhar sakte ho"},
-        {"group": "Travel", "text": "Kalka wali train confirmed hai, seat window wali mili hai"},
-        {"group": "Courses", "text": "CS50 ka naya lecture aa gaya hai"},
-        {"group": "Orders", "text": "Tumhara perfume order out for delivery hai"},
+        {"group": "Travel", "text": "Morning train confirmed hai, window seat mili hai"},
+        {"group": "Courses", "text": "Online course ka naya lecture aa gaya hai"},
+        {"group": "Orders", "text": "Tumhara delivery order out for delivery hai"},
     ],
     "usage_percent_used": 7,
     "usage_reset": "3 January, raat 12:02",

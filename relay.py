@@ -44,7 +44,7 @@ import uuid
 import mqtt_crypto
 import stt_backend
 from converse import (OPUS_AVAILABLE, aec_status,
-                      Call, build_sdp, choose_codec,
+                      Call, CallLanguagePinner, build_sdp, choose_codec,
                       guess_language, parse_sdp_audio, wav_to_pcm)
 from sip_client import (ConnectionClosed, SipClient, _caller_hash,
                         load_config, log_sip, parse_session_expires,
@@ -76,21 +76,17 @@ else:
 API = f"https://api.github.com/repos/{REPO}/contents"
 REPLY_WAIT_SECONDS = 30
 
-# --- Live-call tuning (call out-vqpuql 2026-12-28) ----------
-# He reported: greeting slow + repeating, fillers activating too
-# much after he finishes, mid-sentence interruption, reply speed
-# inconsistent, clarity drops, transcription errors. Constants here
-# so tests can assert them; do not drift back without live proof.
-FILLER_AFTER_S = 7.0    # one filler only on a genuinely long wait
-HOLD_AFTER_S = 10.5     # legacy threshold, NO LONGER auto-starts
-                        # music (live out-k1cylc 2026-12-28: music
-                        # at "random times" = this timer firing on
-                        # slow NORMAL turns, wake+STT+TTS >10.5s,
-                        # with no calm-wait line before it). Music
-                        # now starts ONLY after the agent's one
-                        # live interim calm-wait line finishes
-                        # (see serve()); --hold alone only extends
-                        # the reply deadline.
+# --- Live-call pause contract (updated 2026-12-28) ----------
+# 0..3.0s from speech_end: target reply window (no filler, no music).
+# >=3.0s: emit filler_needed ONCE per turn so the agent speaks one
+#   unique live-TTS filler (never prerecorded, never repeated).
+# >=8.0s: fade in hold music (or promptly after an agent-sent
+#   --interim calm-wait line finishes), never over an active line,
+#   never on goodbye turns, cut atomically by reply or barge-in.
+FILLER_AFTER_S = float(os.environ.get("CALL_FILLER_AFTER_S", "3.0"))
+HOLD_MUSIC_AFTER_S = float(
+    os.environ.get("CALL_HOLD_MUSIC_AFTER_S", "8.0"))
+HOLD_AFTER_S = HOLD_MUSIC_AFTER_S  # back-compat alias
 RESUME_GRACE_S = 0.45    # after endpoint, wait this long for the
                         # speaker to resume before publishing when
                         # completeness is UNKNOWN. SILENCE_END 0.65
@@ -162,9 +158,59 @@ def _norm_words(text):
         for w in (text or "").split()).strip()
 
 
-# Legacy prompt-echo phrase (removed from the prompt above; kept
-# only as a drop-list entry so echo/quiet decodes of it die here).
+# Legacy prompt-echo phrase + common Whisper silence/noise hallucinations.
 _PROMPT_ECHO_PHRASES = ("awaaz saaf aa rahi hai",)
+_NOISE_HALLUCINATIONS = {
+    "you", "thank you", "thanks for watching", "thank you for watching",
+    "please subscribe", "subscribe", "bye bye", "hmm", "uh", "um",
+    "subtitle by", "subtitles by", "amara org", "transcribed by",
+}
+
+
+def is_hallucination(text, conf, audio_rms=None):
+    """Drop obvious Whisper silence/noise fabrications at low confidence
+    or near-silent RMS so invented words never reach the agent."""
+    norm = _norm_words(text)
+    if not norm:
+        return False
+    if norm in _NOISE_HALLUCINATIONS:
+        if conf is not None and conf < -0.8:
+            return True
+        if audio_rms is not None and audio_rms < 0.012:
+            return True
+    if any(p in norm for p in ("thanks for watching", "subtitle by",
+                               "subtitles by", "amara org")):
+        return True
+    return False
+
+
+def resolve_stt_prompt(env_prompt=None, env_mode=None):
+    """Default OFF (no initial_prompt) so zero prompt phrases can leak
+    into transcripts. Opt-in via STT_PROMPT=... or
+    STT_PROMPT_MODE=sentence for A/B benchmarking."""
+    explicit = (os.environ.get("STT_PROMPT", "") if env_prompt is None
+                else env_prompt).strip()
+    if explicit:
+        return explicit
+    mode = (os.environ.get("STT_PROMPT_MODE", "off") if env_mode is None
+            else env_mode).strip().lower()
+    return STT_PROMPT_DEFAULT if mode == "sentence" else ""
+
+
+def resolve_stt_language(raw_lang=None, allow_slow_hi=None):
+    """Return (effective_language, fallback_used).
+    Default 'en' (proven fast Roman Hinglish). 'auto' is allowed for
+    benchmarked auto-detection. 'hi' falls back to 'en' unless
+    STT_ALLOW_SLOW_HI=1 (live benchmark: forced 'hi' was ~10x slower)."""
+    lang = (os.environ.get("STT_LANGUAGE", "en") if raw_lang is None
+            else raw_lang).strip().lower() or "en"
+    allow_hi = (os.environ.get("STT_ALLOW_SLOW_HI", "") == "1"
+                if allow_slow_hi is None else bool(allow_slow_hi))
+    if lang == "auto":
+        return None, False  # faster-whisper auto-detect
+    if lang == "hi" and not allow_hi:
+        return "en", True
+    return lang, False
 
 
 def is_prompt_echo(text, conf, prompt=None):
@@ -512,6 +558,11 @@ class RelayBus:
         self.reply_event = threading.Event()
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self.subscribed = threading.Event()
+        self.in_call = False
+        self.announce_enabled = False
+        self.runner_commit = ""
+        self.chain_info = None
         self._monitor = None
         self._publish_threads = []
         # Streaming reply chunks (stream_reply.py): first audio ~1s
@@ -563,8 +614,15 @@ class RelayBus:
                 if self.chunks is not None:
                     mqtt.subscribe(topic(self.session, "down-chunk"),
                                    self._on_chunk)
+                if self.announce_enabled:
+                    from mqtt_relay import control_topic
+                    mqtt.subscribe(control_topic("discover"),
+                                   self._on_discover)
+                    mqtt.subscribe(control_topic("chain-discover"),
+                                   self._on_chain_discover)
                 with self._lock:
                     self.mqtt = mqtt
+                self.subscribed.set()
                 print("MQTT relay connected (subscribed down)",
                       file=sys.stderr, flush=True)
                 log_timing("mqtt_connected", encrypted=int(bool(self.key)))
@@ -572,12 +630,15 @@ class RelayBus:
                 while not self._stop.is_set() and mqtt.connected.is_set():
                     self._stop.wait(0.5)
                 if not self._stop.is_set():
+                    self.subscribed.clear()
                     print("MQTT relay dropped; reconnecting",
                           file=sys.stderr, flush=True)
             except Exception as exc:  # noqa: BLE001 - GitHub fallback
+                self.subscribed.clear()
                 print(f"MQTT relay unavailable: {type(exc).__name__}",
                       file=sys.stderr, flush=True)
             finally:
+                self.subscribed.clear()
                 with self._lock:
                     if self.mqtt is mqtt:
                         self.mqtt = None
@@ -733,7 +794,13 @@ class RelayBus:
     def _publish(self, direction, payload, second_copy=True):
         def _post():
             from mqtt_relay import topic
-            wire = mqtt_crypto.wrap(payload, key=self.key)
+            try:
+                wire = mqtt_crypto.wrap(payload, key=self.key)
+            except mqtt_crypto.KeyRequiredError as exc:
+                log_timing("mqtt_fail_closed", direction=direction)
+                print(f"MQTT publish aborted (fail closed): {exc}",
+                      file=sys.stderr, flush=True)
+                return
             for attempt in range(6):
                 if self._stop.is_set():
                     return
@@ -786,6 +853,96 @@ class RelayBus:
                              "sent_ts": time.time()},
                       second_copy=False)
 
+    def _reply_control(self, payload, expect_type, builder):
+        """Shared validated encrypted responder for live listener /
+        chain discovery (works even when brokers drop retained msgs)."""
+        from mqtt_relay import NAMESPACE
+        data = self._decode(payload)
+        if not isinstance(data, dict) or data.get("type") != expect_type:
+            return
+        rt = data.get("reply_topic") or ""
+        nonce = data.get("nonce") or ""
+        if (not isinstance(rt, str)
+                or not re.fullmatch(
+                    rf"{re.escape(NAMESPACE)}/reply-[a-f0-9]{{10}}", rt)
+                or not isinstance(nonce, str) or not 4 <= len(nonce) <= 32):
+            return
+        body = builder(nonce)
+        if body is None:
+            return
+        try:
+            wire = mqtt_crypto.wrap(body, key=self.key)
+        except mqtt_crypto.KeyRequiredError:
+            return
+        with self._lock:
+            mqtt = self.mqtt
+        if mqtt is None or not mqtt.connected.is_set():
+            return
+        try:
+            mqtt.publish_json(rt, wire, retain=False, qos=1)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _on_discover(self, payload, retained=False):
+        if self.in_call:
+            return
+        self._reply_control(
+            payload, "who_is_listening",
+            lambda nonce: {
+                "type": "listener_here",
+                "nonce": nonce,
+                "session": self.session,
+                "ts": time.time(),
+                "runner_commit": self.runner_commit,
+            })
+
+    def _on_chain_discover(self, payload, retained=False):
+        if not self.chain_info:
+            return
+        self._reply_control(
+            payload, "chain_query",
+            lambda nonce: {**self.chain_info, "nonce": nonce})
+
+    def publish_listener_announce(self, runner_commit=""):
+        """Publish retained encrypted listener heartbeat so dial_fast
+        and watch_listener discover this listener without PRIVATE_REPO."""
+        from mqtt_relay import control_topic
+        payload = {"session": self.session,
+                   "ts": time.time(),
+                   "runner_commit": runner_commit}
+        try:
+            wire = mqtt_crypto.wrap(payload, key=self.key)
+        except mqtt_crypto.KeyRequiredError:
+            log_timing("mqtt_fail_closed", stage="announce")
+            return False
+        with self._lock:
+            mqtt = self.mqtt
+        if mqtt is None or not mqtt.connected.is_set():
+            return False
+        try:
+            mqtt.publish_json(control_topic("current"), wire,
+                              retain=True, qos=1, wait_ack=True)
+            log_timing("listener_announce_mqtt", retained=1)
+            return True
+        except Exception as exc:  # noqa: BLE001 - best-effort
+            print(f"MQTT announce failed: {type(exc).__name__}",
+                  file=sys.stderr, flush=True)
+            return False
+
+    def publish_filler_needed(self, turn, language, speech_end_ts,
+                              elapsed_s):
+        """Signal the agent ONCE past FILLER_AFTER_S (3.0s) to speak
+        a unique live-TTS calm-wait filler via --interim. Intentionally
+        carries NO 'text' field so watchers never treat it as a
+        transcript or stale-abort trigger."""
+        self._publish("up", {"type": "filler_needed",
+                             "turn": turn,
+                             "language": language,
+                             "speech_end_ts": speech_end_ts,
+                             "elapsed_s": round(elapsed_s, 3),
+                             "sent_ts": time.time()},
+                      second_copy=False)
+
     # --- Warm dial (listener dials out on agent request) --------
     # Payload (encrypted+HMAC via _decode, like replies; plaintext
     # is dropped when a key is loaded, so a stranger on the public
@@ -829,19 +986,35 @@ class RelayBus:
                 or expires_ts < now or sent_ts > now + 30:
             log_timing("dial_request_dropped", reason="expired")
             return
+        greeting_text = data.get("greeting_text") or ""
+        greeting_lang = data.get("greeting_language") or "en"
+        if not isinstance(greeting_text, str) or len(greeting_text) > 300:
+            return
+        if greeting_lang not in ("en", "hi"):
+            greeting_lang = "en"
         with self._lock:
             if request_id in self._dial_seen:
                 return  # dial_fast republishes once; dial once
             self._dial_seen.add(request_id)
-            self.dial_requests.append({
+            req_entry = {
                 "request_id": request_id, "session": session,
                 "greeting_url": greeting_url,
+                "greeting_text": greeting_text.strip(),
+                "greeting_language": greeting_lang,
                 "max_seconds": max(60, min(2700, max_seconds)),
                 "sent_ts": sent_ts, "expires_ts": expires_ts,
-                "received_ts": now})
+                "received_ts": now}
+            if self.in_call:
+                # Immediately tell dial_fast we're busy so it falls
+                # back at once instead of waiting for ack timeout.
+                log_timing("dial_request_in_call_ack")
+                self.publish_dial_ack(req_entry, "in-call")
+                return
+            self.dial_requests.append(req_entry)
         log_timing("dial_request_received",
                    queue=len(self.dial_requests),
-                   custom_greeting=int(bool(greeting_url)))
+                   custom_greeting=int(bool(greeting_url)),
+                   agent_greeting=int(bool(greeting_text.strip())))
         self.dial_event.set()
 
     def take_dial_request(self):
@@ -1000,6 +1173,7 @@ def dial_out(client, cfg, session):
                 return None, 488
             log_timing("codec", codec=choice[0], pt=choice[1],
                        rate=call.sample_rate,
+                       runner_commit=runner_commit,
                        opus_available=int(OPUS_AVAILABLE),
                        aec_available=int(aec_status()[0]),
                        aec_engine=aec_status()[1] or "none")
@@ -1149,7 +1323,7 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
           call_direction="inbound", live_signoff=False,
           wait_playback_idle=None, filler_on_stt=True,
           partial_text_fn=None, greeting_suggestion="",
-          greeting_language="hi"):
+          greeting_language="hi", agent_composed_greeting=False):
     """Turn loop, factored out of main() for simulation testing.
 
     transcribe(pcm_bytes) -> (text, language)
@@ -1177,7 +1351,9 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
     turn = 0
     pending_reply_turn = None  # late reply worth playing next loop
     pending_since = 0.0
+    unanswered_segments = []   # [(turn, text)] coalesced across waits
     last_signoff_idx = None
+    lang_pinner = CallLanguagePinner(switch_turns=2)
     greeting_active = False
     greeting_poll_until = 0.0
     greeting_next_poll = 0.0
@@ -1340,12 +1516,14 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
             "language": greeting_language, "mode": mode,
             "suggested_line": greeting_suggestion,
             "suggested_language": greeting_language,
+            "agent_composed": bool(agent_composed_greeting),
             "direction": call_direction,
             "caller_uri": caller_uri,
             "publish_ts": time.time(),
         }
         log_timing("greeting_requested", turn=turn,
-                   direction=call_direction, live=1)
+                   direction=call_direction, live=1,
+                   agent_composed=int(bool(agent_composed_greeting)))
         bus.publish_transcript(g_payload)
         threading.Thread(
             target=put_file_fn,
@@ -1409,9 +1587,19 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
               f"{len(text)} chars)", file=sys.stderr, flush=True)
         if not text:
             continue
+        language = lang_pinner.update(text, language)
         turn += 1
         # A new spoken turn supersedes any interrupted/stale reply.
         pending_reply_turn = None
+        # Coalescing: preserve unanswered prior speech so the agent
+        # always sees the full combined context instead of starving.
+        unanswered_segments.append((turn, text))
+        if len(unanswered_segments) > 4:
+            unanswered_segments = unanswered_segments[-4:]
+        coalesced = len(unanswered_segments) > 1
+        context_text = " ".join(t for _, t in unanswered_segments)
+        if len(context_text) > 1000:
+            context_text = context_text[-1000:]
         gb = detect_goodbye(text, language) if mode == "owner" else None
         payload = {"turn": turn, "text": text, "language": language,
                    "mode": mode, "caller_uri": caller_uri,
@@ -1420,6 +1608,12 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                    "speech_end_ts": speech_end,
                    "stt_done_ts": stt_done,
                    "publish_ts": time.time()}
+        if coalesced:
+            payload["coalesced_turns"] = [t for t, _ in unanswered_segments]
+            payload["context_text"] = context_text
+            log_timing("turn_coalesced", turn=turn,
+                       merged=len(unanswered_segments),
+                       context_chars=len(context_text))
         if gb is not None and gb.is_goodbye:
             payload["end_call"] = True
             payload["goodbye"] = gb.as_dict()
@@ -1457,32 +1651,33 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
         next_poll = time.time() + 1.5
         chunk_gap_since = None
         wait_started = time.time()
+        wait_started_mono = time.monotonic()
+        speech_end_elapsed_base = max(0.0, wait_started - speech_end)
         extra_fillers = 0
-        # Filler/ack only when play_filler is enabled.
+        filler_requested = False
+        # Filler/ack only when play_filler is enabled (screening).
         next_filler_at = speech_end + FILLER_AFTER_S
-        # Hold state (out-k1cylc 2026-12-28, "music at random
-        # times"): music ONLY after the agent's one live interim
-        # calm-wait line has finished playing -- that line is the
-        # agent declaring a genuine long wait. The old timer
-        # (music at speech_end+10.5s, no line) fired on slow
-        # NORMAL turns (wake+STT+TTS can exceed 10.5s) and also
-        # auto-extended the deadline to 300s. Both removed:
-        # no interim line -> no music, ever, however slow the
-        # turn; agent --hold alone only extends the deadline.
-        # Never on a goodbye turn, never after reply audio.
+        # Hold state (2026-12-28 pause contract):
+        # - 0..3.0s: silent reply window (zero fillers, zero music).
+        # - >=3.0s: emit filler_needed ONCE so the agent speaks one
+        #   unique live-TTS filler (--interim); never prerecorded.
+        # - >=8.0s: start hold music automatically if still waiting
+        #   (or earlier right after an agent-sent --interim line
+        #   finishes). Never over an active interim line, never on
+        #   goodbye turns, never after reply audio started.
         hold_stop = threading.Event()
         hold_thread = [None]
         hold_started = [False]
         hold_deadline_extended = [False]
-        music_armed = [False]  # interim line done -> music allowed
+        music_armed = [False]  # 8.0s timer or interim done -> allowed
         if hasattr(bus, "active_hold_stop"):
             bus.active_hold_stop = hold_stop
 
-        def start_hold():
+        def start_hold(trigger="interim_done"):
             nonlocal hold_stop
             if hold_started[0] or play_hold is None or mode != "owner" \
                     or end_after_reply or not music_armed[0]:
-                return  # no calm-wait line yet -> music forbidden
+                return
             # Re-check at start time (not just loop top): never
             # start music over/after a reply that just landed.
             _ch_p, _ch_c, _ = _chunk_status(turn)
@@ -1496,7 +1691,7 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                 if hasattr(bus, "active_hold_stop"):
                     bus.active_hold_stop = hold_stop
             hold_started[0] = True
-            log_timing("hold_announce", turn=turn,
+            log_timing("hold_announce", turn=turn, trigger=trigger,
                        after_s=round(time.time() - wait_started, 2))
             hold_thread[0] = threading.Thread(
                 target=lambda hs=hold_stop: play_hold(language, hs),
@@ -1539,15 +1734,33 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                 stop_hold(flush=True)
                 log_timing("wait_preempted_by_speech", turn=turn)
                 break
-            # Interim calm-wait line done -> music promptly after
-            # it (owner's sequence: one live line, then music).
-            # This is the ONLY music trigger. If music was cut by
-            # a (second) interim line arriving, restart it after
-            # the line instead of staying silent (out-ppde76).
+            # Monotonic elapsed time since speech_end (immune to
+            # NTP/wall-clock jumps during a wait).
+            _elapsed_since_speech = (
+                speech_end_elapsed_base
+                + (time.monotonic() - wait_started_mono))
+            # Interim calm-wait line status (agent-sent live TTS).
             _interim_played, _interim_done = (False, None)
             if hasattr(bus, "interim_status"):
                 _interim_played, _interim_done = \
                     bus.interim_status(turn)
+            # 3.0s mark: ask the agent ONCE for a unique live-TTS
+            # calm-wait filler (never prerecorded, never repeated).
+            if (mode == "owner" and not filler_requested
+                    and not _reply_started and not _interim_played
+                    and not end_after_reply and not hold_started[0]
+                    and _elapsed_since_speech >= FILLER_AFTER_S
+                    and not call.ended.is_set()):
+                filler_requested = True
+                log_timing("filler_needed", turn=turn,
+                           after_s=round(_elapsed_since_speech, 2))
+                if hasattr(bus, "publish_filler_needed"):
+                    try:
+                        bus.publish_filler_needed(
+                            turn, language, speech_end,
+                            _elapsed_since_speech)
+                    except Exception:  # noqa: BLE001 - best-effort
+                        pass
             if hold_started[0] and hold_stop.is_set() \
                     and _interim_played and not _reply_started \
                     and not end_after_reply:
@@ -1556,12 +1769,16 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                 if hasattr(bus, "active_hold_stop"):
                     bus.active_hold_stop = hold_stop
                 log_timing("hold_rearm_after_interim", turn=turn)
-            # _interim_done here is music-due ts (line audio
-            # finished + gap) from interim_status(). No timer
-            # path: a slow normal turn (no interim, no --hold
-            # line) stays silent until the reply lands.
-            _music_due = (_interim_done is not None
-                          and time.time() >= _interim_done)
+            # Hold music starts either (a) promptly after an
+            # agent-sent --interim calm-wait line finishes, or
+            # (b) at >=HOLD_MUSIC_AFTER_S (8.0s) if still waiting
+            # with no reply and no interim line mid-playback.
+            _interim_music_due = (_interim_done is not None
+                                  and time.time() >= _interim_done)
+            _timer_music_due = (
+                _elapsed_since_speech >= HOLD_MUSIC_AFTER_S
+                and not (_interim_played and _interim_done is None))
+            _music_due = _interim_music_due or _timer_music_due
             if _music_due:
                 music_armed[0] = True
             if not hold_started[0] and play_hold is not None \
@@ -1569,7 +1786,9 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                     and not _reply_started and _music_due \
                     and not (_interim_played
                              and _interim_done is None):
-                start_hold()
+                start_hold(trigger=("interim_done"
+                                    if _interim_music_due
+                                    else "timer_8s"))
                 if not hold_deadline_extended[0]:
                     hold_deadline_extended[0] = True
                     reply_deadline = min(deadline, max(reply_deadline,
@@ -1677,6 +1896,8 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
         stop_hold(flush=False)
         # end_call flag from the agent's reply (screening close, or
         # goodbye+task acknowledgement): hang up after playback drains.
+        if played:
+            unanswered_segments.clear()
         if hasattr(bus, "pop_end_call") and bus.pop_end_call(turn):
             end_after_reply = True
         if end_after_reply and not call.ended.is_set():
@@ -1988,19 +2209,34 @@ class SegmentStt:
         turn_pcm = b"".join(parts)
         started = time.time()
         try:
+            final_budget_s = float(
+                os.environ.get("STT_FINAL_BUDGET_S", "1.2"))
+        except ValueError:
+            final_budget_s = 1.2
+        try:
             speculative = None
             if len(items) == 1:
                 with self._lock:
                     speculative = self._tentative_final.pop(
                         items[0][1], None)
             if speculative is not None and speculative[1] == len(turn_pcm):
+                wait_t = (final_budget_s if final_budget_s > 0 else 30.0)
                 final_text, final_lang = speculative[0].result(
-                    timeout=30)
+                    timeout=wait_t)
                 log_timing("stt_final_speculative_reused",
                            bytes=len(turn_pcm))
+            elif final_budget_s > 0:
+                fut = self._pool.submit(
+                    self._final_transcribe, turn_pcm)
+                final_text, final_lang = fut.result(
+                    timeout=final_budget_s)
             else:
                 final_text, final_lang = self._final_transcribe(
                     turn_pcm)
+        except TimeoutError:
+            log_timing("stt_final_fallback", reason="budget",
+                       budget_s=final_budget_s)
+            return joined, language
         except Exception as exc:  # noqa: BLE001 - fallback, never lose
             log_timing("stt_final_fallback", reason="error",
                        error=type(exc).__name__)
@@ -2110,15 +2346,27 @@ def main():
     stt_holder = {}
     stt_ready = threading.Event()  # set when ANY whisper tier usable
     stt_model_name = os.environ.get("STT_MODEL", "small")
-    stt_language = os.environ.get("STT_LANGUAGE", "en")
-    if stt_language == "hi":
-        print("STT_LANGUAGE=hi ignored: hi decode is ~10x slower; "
-              "forcing en (Roman Hinglish)", file=sys.stderr)
-        stt_language = "en"
+    stt_language, lang_fb = resolve_stt_language()
+    if lang_fb:
+        log_timing("stt_language_fallback", requested="hi", used="en")
+        print("STT_LANGUAGE=hi ignored (set STT_ALLOW_SLOW_HI=1 to override): "
+              "falling back to en (Roman Hinglish)", file=sys.stderr)
     stt_backend_name = stt_backend.select_backend()
+    runner_commit = os.environ.get("GITHUB_SHA", "")[:12]
+    if not runner_commit:
+        try:
+            import subprocess
+            runner_commit = subprocess.check_output(
+                ["git", "rev-parse", "--short=12", "HEAD"],
+                stderr=subprocess.DEVNULL, text=True, timeout=3).strip()
+        except Exception:  # noqa: BLE001 - best-effort log metadata
+            runner_commit = "unknown"
+    stt_final_mode = os.environ.get("STT_FINAL", "whole-small")
     log_timing("config", stt_model=stt_model_name,
                stt_backend=stt_backend_name,
-               stt_language=stt_language,
+               stt_language=(stt_language or "auto"),
+               stt_final_mode=stt_final_mode,
+               runner_commit=runner_commit,
                opus_available=int(OPUS_AVAILABLE),
                aec_available=int(aec_status()[0]),
                aec_engine=aec_status()[1] or "none",
@@ -2274,6 +2522,17 @@ def main():
     key_thread.start()
     threading.Thread(target=load_rotation_state, daemon=True).start()
 
+    if mqtt_crypto.require_key():
+        key_thread.join(timeout=20)
+        if not key_holder.get("key"):
+            log_timing("mqtt_fail_closed", stage="startup")
+            print("FATAL: MQTT_REQUIRE_KEY=1 but MQTT key is unavailable; "
+                  "refusing to start call/listener.", file=sys.stderr,
+                  flush=True)
+            print(json.dumps({"answered": False,
+                              "reason": "mqtt_key_required"}))
+            return 1
+
     cfg = load_config(args.config)
     client = SipClient(cfg).connect()
     msg = client.register()
@@ -2309,10 +2568,9 @@ def main():
     # segment STT needs it to resample 48k opus utterances to 16k).
     call_rate = [8000]
 
-    # Roman-Hinglish sentence prompt (see STT_PROMPT_DEFAULT):
-    # keyword-list prompts translated/garbled Hinglish live.
-    STT_PROMPT = os.environ.get("STT_PROMPT", "").strip() \
-        or STT_PROMPT_DEFAULT
+    # Default OFF (no prompt injection/echo). Opt-in via
+    # STT_PROMPT=... or STT_PROMPT_MODE=sentence for A/B benchmarks.
+    STT_PROMPT = resolve_stt_prompt()
     try:
         stt_fast_beam = min(5, max(1, int(os.environ.get(
             "STT_FAST_BEAM", STT_FAST_BEAM_DEFAULT))))
@@ -2322,15 +2580,15 @@ def main():
                fast_beam=stt_fast_beam)
 
     def _decode(model, audio, beam=1):
-        segments, _info = model.transcribe(
-            audio, beam_size=beam, condition_on_previous_text=False,
-            language=stt_language, without_timestamps=True,
-            temperature=0.0, initial_prompt=STT_PROMPT,
-            # Loop guard: prompt-conditioned decode can repeat a
-            # word forever (bench WER 7.4 loop -> 0.9 with this,
-            # no WER/time cost on normal speech).
-            no_repeat_ngram_size=3,
-            no_speech_threshold=0.6)
+        kw = dict(beam_size=beam, condition_on_previous_text=False,
+                  language=stt_language, without_timestamps=True,
+                  temperature=0.0,
+                  # Loop guard: prevents runaway repetition.
+                  no_repeat_ngram_size=3,
+                  no_speech_threshold=0.6)
+        if STT_PROMPT:
+            kw["initial_prompt"] = STT_PROMPT
+        segments, _info = model.transcribe(audio, **kw)
         parts, logprobs = [], []
         for seg in segments:
             parts.append(seg.text.strip())
@@ -2339,6 +2597,12 @@ def main():
         text = " ".join(p for p in parts if p).strip()
         conf = min(logprobs) if logprobs else None
         return text, conf
+
+    def _audio_rms(audio):
+        if not len(audio):
+            return 0.0
+        import numpy as _np
+        return float(_np.sqrt(_np.mean(_np.square(audio))))
 
     def _transcribe_whisper(audio, allow_rescue=False):
         # Partials: base beam2 only. Serial small rescue is gone
@@ -2350,7 +2614,8 @@ def main():
         text = ""
         if fast is not None:
             text, conf = _decode(fast, audio, beam=stt_fast_beam)
-            if is_prompt_echo(text, conf, STT_PROMPT):
+            if (STT_PROMPT and is_prompt_echo(text, conf, STT_PROMPT)) \
+                    or is_hallucination(text, conf, _audio_rms(audio)):
                 log_timing("stt_prompt_echo_drop", chars=len(text),
                            conf=round(conf, 2) if conf is not None
                            else -9)
@@ -2463,7 +2728,8 @@ def main():
         seconds = len(audio) / 16000.0
         if seconds <= 20.0:
             text, conf = _decode(model, audio, beam=2)
-            if is_prompt_echo(text, conf, STT_PROMPT):
+            if (STT_PROMPT and is_prompt_echo(text, conf, STT_PROMPT)) \
+                    or is_hallucination(text, conf, _audio_rms(audio)):
                 log_timing("stt_prompt_echo_drop", chars=len(text),
                            conf=round(conf, 2) if conf is not None
                            else -9)
@@ -2477,8 +2743,9 @@ def main():
             if len(chunk) < 1600:  # <0.1s tail
                 break
             text, conf = _decode(model, chunk, beam=2)
-            if text.strip() and not is_prompt_echo(
-                    text, conf, STT_PROMPT):
+            if text.strip() and not (
+                    STT_PROMPT and is_prompt_echo(text, conf, STT_PROMPT)) \
+                    and not is_hallucination(text, conf, _audio_rms(chunk)):
                 texts.append(text.strip())
             if start + window >= len(audio):
                 break
@@ -2551,10 +2818,12 @@ def main():
 
     def run_call(call, session, bus, mode="owner", caller_uri="",
                  greeting_variant=0, custom_greeting=None,
-                 call_direction="inbound", max_seconds=None):
+                 call_direction="inbound", max_seconds=None,
+                 greeting_text="", greeting_language_override=None):
         """Greeting + turn loop for one connected call."""
         active.update(call=call, bus=bus, session=session, mode=mode,
                       caller_uri=caller_uri)
+        bus.in_call = True
         call_rate[0] = call.sample_rate
 
         def watch_ended():
@@ -2569,6 +2838,8 @@ def main():
         call.on_tentative = segment_stt.on_tentative
 
         chunk_turn_gen = {}
+        from opus_media import RunningGainNormalizer
+        gain_norm = RunningGainNormalizer()
 
         def on_interrupt(gen):
             # Barge-in flushed chunk playback: serve must fall back
@@ -2607,6 +2878,7 @@ def main():
                                via="interim_chunk")
                 call.flush_playback()
                 chunk_turn_gen[turn] = call._interrupt_gen
+                gain_norm.reset()
                 log_timing("interim_playback_start", turn=turn)
             if first:
                 hs = getattr(bus, "active_hold_stop", None)
@@ -2615,13 +2887,13 @@ def main():
                     log_timing("hold_stop", turn=turn, via="chunk")
                 call.flush_playback()
                 chunk_turn_gen[turn] = call._interrupt_gen
+                gain_norm.reset()
                 log_timing("reply_playback_start", turn=turn,
                            via="chunk", chunk_rate=rate)
             gen = chunk_turn_gen.get(turn)
-            from opus_media import apply_gain_db
             ok = call.queue_pcm(
-                apply_gain_db(_resample_pcm(pcm, rate,
-                                            call.sample_rate)),
+                gain_norm.process(_resample_pcm(pcm, rate,
+                                                call.sample_rate)),
                 expected_gen=gen)
             if not ok:
                 bus.chunk_interrupted_turn = turn
@@ -2656,8 +2928,15 @@ def main():
         with _rotation_lock:
             _rotation["greeting"] = _g_idx
         persist_rotation_state()
-        greeting_suggestion = GREETING_SUGGESTIONS[_g_idx - 1]
-        greeting_language = GREETING_LANGS[_g_idx - 1]
+        agent_composed_greeting = bool((greeting_text or "").strip())
+        if agent_composed_greeting:
+            greeting_suggestion = greeting_text.strip()
+            greeting_language = (greeting_language_override
+                                 if greeting_language_override in ("en", "hi")
+                                 else guess_language(greeting_suggestion))
+        else:
+            greeting_suggestion = GREETING_SUGGESTIONS[_g_idx - 1]
+            greeting_language = GREETING_LANGS[_g_idx - 1]
         if mode == "screening":
             play_wav_file(f"screen-greet-en-{greeting_variant + 1}.wav")
         elif custom_greeting:
@@ -2784,8 +3063,10 @@ def main():
                           filler_on_stt=(mode == "screening"),
                           partial_text_fn=segment_stt.latest_partial_text,
                           greeting_suggestion=greeting_suggestion,
-                          greeting_language=greeting_language)
+                          greeting_language=greeting_language,
+                          agent_composed_greeting=agent_composed_greeting)
         finally:
+            bus.in_call = False
             # Always BYE on exit (goodbye, screening close, max
             # seconds, error) unless he already hung up (audit A14).
             if not call.ended.is_set():
@@ -2798,7 +3079,8 @@ def main():
         return turns, round(time.time() - started, 1)
 
     def do_outbound(session, greeting_source=None, max_seconds=None,
-                    ack_bus=None, ack_req=None):
+                    ack_bus=None, ack_req=None,
+                    greeting_text="", greeting_language=None):
         """Dial the owner and serve the outbound call on `session`.
 
         Shared by mode=call (fresh runner, fallback route) and the
@@ -2847,7 +3129,9 @@ def main():
             return False, 0, 0, reason, code
         turns, duration = run_call(
             call, session, bus, custom_greeting=custom_greeting,
-            call_direction="outbound", max_seconds=max_seconds)
+            call_direction="outbound", max_seconds=max_seconds,
+            greeting_text=greeting_text,
+            greeting_language_override=greeting_language)
         flush_status()
         bus.close()
         return True, turns, duration, "answered", 200
@@ -2879,6 +3163,20 @@ def main():
         session = base_session if call_number == 1 \
             else f"{base_session}-{call_number}"
         bus = RelayBus(session, key=key_holder.get("key"))
+        announce_enabled = os.environ.get("ANNOUNCE_SESSION") == "1"
+        bus.announce_enabled = announce_enabled
+        bus.runner_commit = runner_commit
+        if os.environ.get("CHAIN_ID"):
+            try:
+                _nw = float(os.environ.get("CHAIN_NEXT_WAKE") or 0)
+            except ValueError:
+                _nw = 0
+            bus.chain_info = {
+                "chain_id": os.environ["CHAIN_ID"],
+                "slot": os.environ.get("CHAIN_SLOT", "a"),
+                "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+                "next_wake": _nw,
+            }
         if pending_dial:
             with bus._lock:
                 for req in pending_dial:
@@ -2891,15 +3189,32 @@ def main():
         active.update(bus=bus, session=session)
         set_status(session, "listening", bus)
         log_timing("listening", encrypted=int(bool(key_holder.get("key"))),
+                   runner_commit=runner_commit,
                    opus_available=int(OPUS_AVAILABLE),
                    aec_available=int(aec_status()[0]),
                    aec_engine=aec_status()[1] or "none")
-        if os.environ.get("ANNOUNCE_SESSION") == "1":
+        last_announce_ts = 0.0
+        def _announce(msg="relay current session"):
+            nonlocal last_announce_ts
+            last_announce_ts = time.time()
+            # Primary: retained encrypted MQTT heartbeat (single-repo).
             threading.Thread(
-                target=put_file,
-                args=("relay/current-session.txt",
-                      f"{session}\n{int(time.time())}".encode(),
-                      "relay current session"), daemon=True).start()
+                target=bus.publish_listener_announce,
+                args=(runner_commit,), daemon=True).start()
+            # Legacy companion repo file (only when configured).
+            if REPO and TOKEN:
+                threading.Thread(
+                    target=put_file,
+                    args=("relay/current-session.txt",
+                          f"{session}\n{int(last_announce_ts)}".encode(),
+                          msg), daemon=True).start()
+        if announce_enabled:
+            # Wait briefly for MQTT subscribe so dial_requests sent
+            # right after announcement cannot race past SUBACK.
+            if bus.subscribed.wait(timeout=5.0):
+                _announce("relay current session")
+            else:
+                log_timing("announce_deferred", reason="not_subscribed")
         invite = None
         dial_req = None
         sip_dead = False
@@ -2912,6 +3227,9 @@ def main():
         # rings ~2-3s after the agent asks, vs ~49s for a fresh
         # dispatch (measured out-nx4vd9 / out-ppde76).
         while invite is None and dial_req is None:
+            if announce_enabled and bus.subscribed.is_set() \
+                    and time.time() - last_announce_ts >= 55.0:
+                _announce("relay listener heartbeat")
             dial_req = bus.take_dial_request()
             if dial_req is not None:
                 break
@@ -2945,7 +3263,9 @@ def main():
                 dial_req["session"],
                 greeting_source=dial_req["greeting_url"] or None,
                 max_seconds=dial_req["max_seconds"],
-                ack_bus=bus, ack_req=dial_req)
+                ack_bus=bus, ack_req=dial_req,
+                greeting_text=dial_req.get("greeting_text", ""),
+                greeting_language=dial_req.get("greeting_language"))
             total_turns += turns
             print(f"warm outbound done: answered={answered} "
                   f"reason={reason} turns={turns} "
@@ -3004,6 +3324,7 @@ def main():
                         chosen=choice)
         log_timing("codec", codec=choice[0], pt=choice[1],
                    rate=call.sample_rate,
+                   runner_commit=runner_commit,
                    opus_available=int(OPUS_AVAILABLE),
                    aec_available=int(aec_status()[0]),
                    aec_engine=aec_status()[1] or "none",

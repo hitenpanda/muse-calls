@@ -691,6 +691,51 @@ def apply_gain_db(pcm: bytes, gain_db=3.0, ceiling=30000) -> bytes:
     return _pack(out)
 
 
+class RunningGainNormalizer:
+    """Streaming loudness normalizer (zero lookahead) with soft-knee
+    limiting so consecutive turns/greetings stay within ~+-1 dB of
+    target RMS instead of drifting by ~3 dB with fixed gain."""
+
+    def __init__(self, target_dbfs=-16.0, min_gain_db=-12.0,
+                 max_gain_db=9.0, ceiling=30000, alpha=0.35,
+                 silence_rms=150.0):
+        self.target_rms = 32768.0 * (10.0 ** (target_dbfs / 20.0))
+        self.min_gain = 10.0 ** (min_gain_db / 20.0)
+        self.max_gain = 10.0 ** (max_gain_db / 20.0)
+        self.ceiling = ceiling
+        self.alpha = alpha
+        self.silence_rms = silence_rms
+        self._gain = 1.0
+
+    def reset(self):
+        self._gain = 1.0
+
+    def process(self, pcm: bytes) -> bytes:
+        import math
+        if not pcm:
+            return pcm
+        samples = _samples(pcm)
+        if not samples:
+            return b""
+        rms = math.sqrt(sum(s * s for s in samples) / len(samples))
+        if rms >= self.silence_rms:
+            desired = self.target_rms / rms
+            desired = max(self.min_gain, min(self.max_gain, desired))
+            self._gain = (1.0 - self.alpha) * self._gain + self.alpha * desired
+        g = self._gain
+        knee = self.ceiling * 0.75
+        out = []
+        for v in samples:
+            x = v * g
+            ax = abs(x)
+            if ax > knee:
+                x = math.copysign(
+                    knee + (self.ceiling - knee) * math.tanh(
+                        (ax - knee) / (self.ceiling - knee)), x)
+            out.append(x)
+        return _pack(out)
+
+
 def pcm48_to_16k(pcm48: bytes) -> bytes:
     """48k -> 16k: feed whisper directly (better STT than the current
     8k -> fake-16k upsample; the 4-8kHz band is real speech energy)."""

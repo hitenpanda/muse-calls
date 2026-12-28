@@ -80,7 +80,7 @@ In your fork: Settings → Secrets and variables → Actions.
 | `SIP_TARGET` | Owner SIP URI the agent rings, e.g. `sip:<owner>@sip.linphone.org` |
 | `MQTT_KEY_HEX` | Your generated 32-byte hex key from step 3 |
 | `SIP_ALLOWLIST` | Owner SIP URI(s) allowed inbound without screening, comma-separated (optional if `SIP_TARGET` is your URI — used as fallback) |
-| `PRIVATE_TOKEN` | PAT for your private fallback repo (migration step 1; see below) |
+| `PRIVATE_TOKEN` | *Optional legacy* PAT for a private companion fallback repo (not required in single-repo MQTT mode) |
 
 **Variables** (non-sensitive configuration):
 
@@ -90,11 +90,17 @@ In your fork: Settings → Secrets and variables → Actions.
 | `AGENT_NAME` | Your agent's own name (it never uses a substitute persona) |
 | `MQTT_NAMESPACE` | Your unguessable topic prefix from step 3 (must match agent side exactly) |
 | `OWNER_TTS_NAME` / `OWNER_TTS_NAME_HI` | Spelling TTS pronounces correctly, if different from `OWNER_NAME` (EN / Hindi TTS) |
-| `PRIVATE_REPO` | `you/your-private-repo` for transcript/status fallback + heartbeat (migration step 1) |
-| `MQTT_REQUIRE_KEY` | `1` = fail closed if MQTT key missing (no plaintext degrade) |
-| `STT_FINAL` | `whole-small` (default, whole-turn small final) or `segments` (revert to joined-segment finals) |
+| `PRIVATE_REPO` | *Optional legacy* `you/your-private-repo` fallback |
+| `MQTT_REQUIRE_KEY` | `1` (recommended) = fail closed if MQTT key missing (no plaintext degrade) |
+| `STT_FINAL` | `whole-small` (default, capped by `STT_FINAL_BUDGET_S`) or `segments` |
+| `STT_FINAL_BUDGET_S` | `1.2` default: max wait on `whole-small` before falling back to decoded `base` text |
+| `STT_PROMPT_MODE` | `off` (default, zero prompt-echo) or `sentence` (A/B benchmark only) |
+| `STT_LANGUAGE` | `en` (default, fast Roman Hinglish), `auto` (bench A/B), or `hi` (requires `STT_ALLOW_SLOW_HI=1`) |
+| `STT_SEGMENT_FRAMES` | Streaming emit window in 20 ms frames (`125` = 2.5 s; clamped `75..250`) |
+| `CALL_FILLER_AFTER_S` | `3.0` default: emit `filler_needed` once after 3 s silence |
+| `CALL_HOLD_MUSIC_AFTER_S` | `8.0` default: fade in hold music after 8 s wait |
 | `MQTT_BROKER` | Broker host (default: public EMQX) |
-| `STT_BACKEND` / `STT_MODEL` / `STT_LANGUAGE` | Speech-to-text choice (default faster-whisper; see SYSTEM-PROMPT.md for the language trade-offs) |
+| `STT_BACKEND` / `STT_MODEL` | Speech-to-text choice (`whisper` default; `parakeet` opt-in) |
 | `LISTENER_CHAIN` | `on` to keep the 24/7 listener self-perpetuating |
 
 Also configure, on the **agent side** (private machine, not GitHub):
@@ -208,14 +214,16 @@ listening; mic-focus/noise test; greeting instant at pickup).
   normalise loudness, log the codec and runner commit every call.
 
 
-## Migration step 1 (current state, 2026-12-28)
+## Single-repo MQTT-first mode (default)
 
-`MQTT_KEY_HEX` (secret/env) is read **first** on runner and agent;
-the legacy private-repo key file (`relay/mqtt-key.txt`) is only a
-fallback. The private repo (`PRIVATE_REPO` var + `PRIVATE_TOKEN`
-secret) still provides transcript/reply/status file fallback,
-session announce, listener heartbeat/kill-switch, and greeting
-rotation state. If the private pair is unconfigured, the GitHub
-fallback disables itself (MQTT only) — it never writes transcripts
-to the public repo. Do not delete the private repo until retained
-encrypted MQTT announce/heartbeat replaces it (next step).
+No private companion repo is required: listener discovery uses live
+encrypted MQTT request/reply (`<MQTT_NAMESPACE>/listener/discover` and
+`/chain-discover`, proven live on `broker.emqx.io`, which drops retained
+messages for late subscribers) alongside retained `current`/`chain` for
+private brokers. Transcripts, replies, and `filler_needed` signals all
+travel encrypted over MQTT using `MQTT_KEY_HEX`. Cold-dispatch fallback
+in `dial_fast.py` calls the GitHub Actions REST API directly using
+`GITHUB_REPOSITORY` + `GITHUB_TOKEN`. If `PRIVATE_REPO` / `PRIVATE_TOKEN`
+or `GITHUB_CALLS_HELPER` are set, they continue to work as legacy
+fallbacks. Run `python3 mqtt_relay.py --probe-rtt` on your agent host to
+separate broker latency from clock skew.

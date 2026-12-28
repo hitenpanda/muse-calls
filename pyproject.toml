@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "muse-calls"
+version = "0.2.0"
+description = "Free, encrypted, real-time two-way SIP voice calls for any AI agent"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []  # core SIP / MQTT / crypto / call loop is pure stdlib
+
+[project.optional-dependencies]
+stt = ["faster-whisper>=1.2.1", "numpy>=1.26.4"]
+parakeet = ["sherpa-onnx==2.0.4", "numpy>=1.26.4"]
+bench = ["faster-whisper==1.2.1", "sherpa-onnx==2.0.4", "useful-moonshine-onnx==20251121", "numpy==1.26.4"]
+dev = ["PyYAML>=6.0", "numpy>=1.26.4"]
+
+[tool.setuptools]
+py-modules = [
+  "aec",
+  "bench_stt",
+  "briefing",
+  "converse",
+  "dial_fast",
+  "goodbye",
+  "incremental_stt",
+  "midcall_check",
+  "mqtt_crypto",
+  "mqtt_relay",
+  "opus_media",
+  "relay",
+  "screening",
+  "sheet_share_detect",
+  "sip_client",
+  "speed_probe",
+  "stream_reply",
+  "stt_backend",
+  "watch_listener",
+  "watch_turn",
+  "watcher_contract",
+]

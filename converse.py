@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
-"""Real-time conversational call for a Muse agent.
+"""Real-time RTP media & call state machine for muse-calls.
 
-Inbound (listen) or outbound (call) SIP call where the agent converses:
-VAD endpointing -> faster-whisper STT -> small local LLM -> TTS voice.
-Language rule: owner speaks English -> reply English; Hinglish -> Hinglish.
-Writes conversation.jsonl with every turn for the agent afterwards.
-Names come from OWNER_NAME / AGENT_NAME env (generic defaults).
+Handles continuous 20ms RTP send/receive, Opus 48k / G.711 8k media,
+jitter buffering, SpeexDSP AEC integration, VAD endpointing, barge-in,
+in-dialog SIP refresh/renegotiation, and call-level language pinning.
+All thinking, memory, and voice synthesis live on the agent side —
+there is deliberately NO substitute in-call LLM here.
 """
-import argparse
-import asyncio
-import json
 import math
 import os
 import random
@@ -59,30 +56,6 @@ def aec_status():
 OWNER_NAME = os.environ.get("OWNER_NAME", "").strip()
 AGENT_NAME = os.environ.get("AGENT_NAME", "").strip() or "Muse"
 
-SYSTEM = (
-    f"You are {AGENT_NAME}, "
-    + (f"{OWNER_NAME}'s " if OWNER_NAME else "the owner's ")
-    + "personal AI assistant, talking to them on a "
-    f"phone call. Be warm, sharp and natural, in your own voice as {AGENT_NAME}. "
-    "Keep replies short: 1-3 sentences, spoken "
-    "style, no lists or markdown. IMPORTANT: never accept a task and jump "
-    "straight into it. Exactly like in chat, first ask clarifying "
-    "questions to remove every doubt so the work comes out exactly as he "
-    "wants: what exactly, which file/sheet/person, format, deadline, and "
-    "anything he would otherwise have to correct later. Ask ONE question "
-    "at a time, listen to his answer, then ask the next, until the task "
-    "is fully clear. For Google Sheets work always clarify columns and "
-    "order, sorting, duplicates handling, and format. When everything is "
-    "clear, summarise the full task back to him and ask 'sahi hai?' / "
-    "'is that right?'. Only after he confirms, say you will do it right "
-    "after the call and report back on WhatsApp and by calling again. "
-    "The same applies when you called him about some work that came up: "
-    "explain it, then ask him the questions needed before acting. "
-    "Never invent facts "
-    "about his accounts, sheets or schedule; if you don't know, say you "
-    "will check after the call."
-)
-
 
 def rms(pcm: bytes) -> float:
     if len(pcm) < 2:
@@ -103,12 +76,58 @@ _HINGLISH_MARKERS = {
 def guess_language(text):
     """Reply-language guess from a Roman-script transcript.
 
-    STT forces language="en" (Hindi/Devanagari decode is ~10x slower
-    and loops — SPEED.md §4), so Hinglish arrives in Roman script;
-    marker words decide whether the agent replies in Hinglish or English.
-    Never force language="hi" in STT."""
+    STT defaults to language="en" (fast Roman Hinglish; auto-detect
+    and slow 'hi' are opt-in via STT_LANGUAGE). Marker words decide
+    whether the agent replies in Hinglish or English."""
     words = {w.strip(".,!?").lower() for w in (text or "").split()}
     return "hi" if words & _HINGLISH_MARKERS else "en"
+
+
+class CallLanguagePinner:
+    """Pin the call's reply language once clearly detected so TTS
+    prosody never flip-flops turn to turn on short ambiguous words
+    like 'ok'/'yes'/'haan'. Requires `switch_turns` consecutive
+    clear turns in the opposite language to switch."""
+
+    def __init__(self, switch_turns=2):
+        self.switch_turns = max(1, switch_turns)
+        self.pinned = None
+        self._streak_lang = None
+        self._streak = 0
+
+    def update(self, text, detected=None):
+        raw = (text or "").strip()
+        if not raw:
+            return self.pinned or (detected or "en")
+        words = [w.strip(".,!?;:").lower() for w in raw.split()]
+        words = [w for w in words if w]
+        has_devanagari = any("\u0900" <= ch <= "\u097f" for ch in raw)
+        has_hi = has_devanagari or bool(set(words) & _HINGLISH_MARKERS)
+        # Clear turn = Devanagari/Hinglish marker OR >=3 English words
+        # with zero Hinglish markers (short 'ok'/'haan' stays pinned).
+        if has_hi:
+            clear_lang = "hi"
+        elif len(words) >= 3:
+            clear_lang = "en"
+        else:
+            return self.pinned or (detected or guess_language(raw))
+        if self.pinned is None:
+            self.pinned = clear_lang
+            return self.pinned
+        if clear_lang == self.pinned:
+            self._streak_lang = None
+            self._streak = 0
+            return self.pinned
+        if clear_lang == self._streak_lang:
+            self._streak += 1
+        else:
+            self._streak_lang = clear_lang
+            self._streak = 1
+        if self._streak >= self.switch_turns:
+            self.pinned = clear_lang
+            self._streak_lang = None
+            self._streak = 0
+        return self.pinned
 
 
 def wav_to_pcm(data: bytes, rate: int) -> bytes:
@@ -136,71 +155,6 @@ def wav_to_pcm(data: bytes, rate: int) -> bytes:
         return samples.tobytes()
     from sip_client import _resample_pcm
     return _resample_pcm(samples.tobytes(), src_rate, rate)
-
-
-class Brain:
-    def __init__(self):
-        from faster_whisper import WhisperModel
-        self.stt = WhisperModel("small", device="cpu", compute_type="int8")
-        from huggingface_hub import hf_hub_download
-        model_path = hf_hub_download(
-            "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
-            "qwen2.5-1.5b-instruct-q4_k_m.gguf")
-        from llama_cpp import Llama
-        self.llm = Llama(model_path=model_path, n_ctx=4096,
-                         n_threads=os.cpu_count() or 4, verbose=False)
-        self.history = [{"role": "system", "content": SYSTEM}]
-
-    def transcribe(self, pcm: bytes, rate: int = 8000):
-        import numpy as np
-        audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
-        if rate != 16000 and len(audio):
-            n_out = max(1, int(len(audio) * 16000 / rate))
-            audio = np.interp(
-                np.linspace(0, len(audio) - 1, n_out),
-                np.arange(len(audio)), audio).astype(np.float32)
-        # Forced en: Roman Hinglish, ~10x faster than hi decode
-        # (SPEED.md §4). temperature=0 caps fallback-decode retries
-        # (tested 2026-12-28: identical transcript, no slowdown).
-        segments, _info = self.stt.transcribe(
-            audio, beam_size=1, condition_on_previous_text=False,
-            language="en", without_timestamps=True, temperature=0.0)
-        text = " ".join(s.text.strip() for s in segments).strip()
-        return text, guess_language(text)
-
-    def reply(self, text: str, language: str) -> str:
-        hinglish = language in ("hi", "ur")
-        style = (
-            "Reply in Hinglish: Hindi written in Roman script mixed with "
-            "English, exactly like they speak. Example: 'Haan, samajh "
-            "gayi, main abhi kar deti hoon.'"
-            if hinglish else
-            "Reply in English only, since he spoke English.")
-        self.history.append({"role": "user", "content": text})
-        messages = self.history + [{"role": "system", "content": style}]
-        out = self.llm.create_chat_completion(
-            messages=messages, max_tokens=60, temperature=0.7)
-        answer = out["choices"][0]["message"]["content"].strip()
-        self.history.append({"role": "assistant", "content": answer})
-        return answer
-
-
-async def _tts(text: str, hinglish: bool, out_mp3: str):
-    import edge_tts
-    voice = "hi-IN-SwaraNeural" if hinglish else "en-IN-NeerjaNeural"
-    await edge_tts.Communicate(text, voice).save(out_mp3)
-
-
-def speak_pcm(text: str, hinglish: bool, rate: int = 8000) -> bytes:
-    """Synthesize speech, return mono 16-bit PCM at `rate`
-    (48000 on opus calls so replies keep their clarity)."""
-    mp3 = "/tmp/reply.mp3"
-    asyncio.run(_tts(text, hinglish, mp3))
-    import miniaudio
-    decoded = miniaudio.decode_file(
-        mp3, output_format=miniaudio.SampleFormat.SIGNED16,
-        nchannels=1, sample_rate=rate)
-    return decoded.samples.tobytes()
 
 
 class Call:
@@ -1237,7 +1191,12 @@ class Call:
                 if stats is None or not stats.far_active:
                     noise_floor = 0.98 * noise_floor + 0.02 * level
                 pre_roll.append(packet)
-            if speech_at and voiced_frames >= 125:
+            try:
+                seg_frames = min(250, max(75, int(
+                    os.environ.get("STT_SEGMENT_FRAMES", "125"))))
+            except ValueError:
+                seg_frames = 125
+            if speech_at and voiced_frames >= seg_frames:
                 # 2.5s streaming segment cap (2026-12-28 on-the-go
                 # STT): emit while he is still speaking so decode
                 # starts ~2.5s into speech, not after he stops.
@@ -1408,12 +1367,6 @@ class Call:
         starts immediately instead of queueing behind it."""
         self._flush_out()
 
-    def say(self, text: str, hinglish: bool):
-        from goodbye import phoneticize_for_tts
-        text = phoneticize_for_tts(text, "hi" if hinglish else "en")
-        return self.send_pcm(speak_pcm(text, hinglish,
-                                       rate=self.sample_rate))
-
     def next_utterance(self, client, deadline):
         """Next queued utterance PCM, or None on BYE/deadline."""
         item = self.next_utterance_meta(client, deadline)
@@ -1462,262 +1415,3 @@ class Call:
     def queued_utterances(self):
         return self._utterances.qsize()
 
-
-def converse(client, call, greeting, greeting_hinglish, max_seconds, log):
-    call.start_recorder()
-    started = time.time()
-    deadline = started + max_seconds
-    if BRAIN is None:
-        # Answer instantly with the pre-recorded greeting while the brain
-        # finishes loading, then start conversing.
-        greeting_file = ("greeting48-inbound.wav"
-                         if call.sample_rate == 48000
-                         else "greeting-inbound.wav")
-        try:
-            with open(greeting_file, "rb") as f:
-                call.send_pcm(wav_to_pcm(f.read(), call.sample_rate))
-        except OSError:
-            pass
-        while BRAIN is None and time.time() < deadline:
-            time.sleep(0.05)
-    call.say(greeting, greeting_hinglish)
-    log.append({"role": "assistant", "text": greeting})
-    while time.time() < deadline:
-        pcm = call.next_utterance(client, deadline)
-        if pcm is None:
-            break
-        # Instant filler in the agent's own voice so the call never goes blank
-        # while STT + LLM think.
-        try:
-            with open("filler.wav", "rb") as f:
-                call.send_pcm(wav_to_pcm(f.read(), call.sample_rate),
-                              preempt=False)
-        except OSError:
-            pass
-        text, language = BRAIN.transcribe(pcm, rate=call.sample_rate)
-        # No transcript/reply text in logs (audit A2).
-        print(f"caller turn ({language}, {len(text)} chars)",
-              file=sys.stderr)
-        if not text:
-            continue
-        log.append({"role": "user", "text": text, "language": language})
-        from goodbye import detect_goodbye, pick_signoff
-        gb = detect_goodbye(text, language)
-        if gb.is_goodbye and not gb.has_task:
-            signoff = pick_signoff(gb.language)
-            log.append({"role": "assistant", "text": signoff["chat"]})
-            try:
-                wav_name = (signoff["wav48"]
-                            if call.sample_rate == 48000
-                            else signoff["wav"])
-                with open(wav_name, "rb") as f:
-                    call.send_pcm(wav_to_pcm(f.read(),
-                                             call.sample_rate))
-            except OSError:
-                call.say(signoff["tts"], gb.language == "hi")
-            break
-        answer = BRAIN.reply(text, language)
-        log.append({"role": "assistant", "text": answer})
-        call.say(answer, language in ("hi", "ur"))
-        if gb.is_goodbye:
-            break
-    call.stop.set()
-    return {"answered": True, "turns": len(log),
-            "duration": round(time.time() - started, 1)}
-
-
-BRAIN = None
-
-
-def main():
-    global BRAIN
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--config", required=True)
-    parser.add_argument("mode", choices=["listen", "call"])
-    _owner_tts = (os.environ.get("OWNER_TTS_NAME", "").strip()
-                  or OWNER_NAME)
-    parser.add_argument("--greeting", default=(
-        f"Hi {_owner_tts + ', ' if _owner_tts else ''}"
-        f"{AGENT_NAME} here. Boliye, kya kaam hai?"))
-    parser.add_argument("--wait-seconds", type=int, default=600)
-    parser.add_argument("--max-seconds", type=int, default=600)
-    args = parser.parse_args()
-
-    cfg = load_config(args.config)
-    def load_brain():
-        global BRAIN
-        print("Loading brain (STT + LLM)...", file=sys.stderr)
-        BRAIN = Brain()
-        print("Brain ready.", file=sys.stderr)
-    threading.Thread(target=load_brain, daemon=True).start()
-    client = SipClient(cfg).connect()
-    msg = client.register()
-    print(f"REGISTER -> {msg.status if msg else 'timeout'}", file=sys.stderr)
-    log = []
-
-    if args.mode == "listen":
-        deadline = time.time() + args.wait_seconds
-        invite = None
-        while time.time() < deadline:
-            msg = client.receive(timeout=max(1, deadline - time.time()))
-            if msg is None:
-                break
-            if msg.start_line.startswith("INVITE "):
-                invite = msg
-                break
-            if msg.start_line.startswith("OPTIONS "):
-                client.respond(msg, 200, "OK")
-        if invite is None:
-            print(json.dumps({"answered": False, "reason": "no inbound call"}))
-            return 2
-        # Caller allowlist (audit A3): the legacy converse path has
-        # no screening, so strangers are rejected here; screened
-        # calls go through relay.py.
-        from screening import is_owner
-        caller_uri = uri_of(invite.header("from")) or ""
-        if not is_owner(caller_uri):
-            print(f"Rejected non-allowlisted caller "
-                  f"hash={_caller_hash(caller_uri)}", file=sys.stderr)
-            client.respond(invite, 603, "Decline")
-            print(json.dumps({"answered": False,
-                              "reason": "caller not allowlisted"}))
-            return 2
-        parsed = parse_sdp_audio(invite.body) if parse_sdp_audio else None
-        choice = choose_codec(parsed) if parsed else None
-        if not parsed or not choice or not parsed["ip"] \
-                or not parsed["port"]:
-            client.respond(invite, 488, "Not Acceptable Here")
-            print(json.dumps({"answered": False,
-                              "reason": "no supported codec/media"}))
-            return 2
-        call = Call(client, parsed["ip"], parsed["port"], choice[0],
-                    payload_type=choice[1])
-        media_ip, media_port = call.media_address()
-        sdp = build_sdp(client.username, media_ip, media_port,
-                        chosen=choice)
-        to_tag = uuid.uuid4().hex[:12]
-        seconds, refresher = parse_session_expires(
-            invite.header("session-expires"))
-        call.set_dialog(uri_of(invite.header("from")), to_tag, sdp,
-                        session_expires=seconds or 180, refresher=refresher,
-                        we_are_uac=False,
-                        remote_contact=uri_of(invite.header("contact")),
-                        route_set=record_route_set(invite),
-                        local_uri=uri_of(invite.header("to")) or client.aor,
-                        local_tag=to_tag,
-                        remote_tag=client._tag_of(invite.header("from")),
-                        call_id=invite.header("call-id"))
-        client.respond(invite, 180, "Ringing", to_tag=to_tag)
-        ok_text = client.respond(
-            invite, 200, "OK", body=sdp, to_tag=to_tag,
-            extra_headers={"Supported": "timer",
-                           "Session-Expires":
-                               f"{seconds or 180};refresher={refresher or 'uas'}"})
-        call.start_recorder()
-        call.start_200_retransmit(ok_text)
-        result = converse(client, call, args.greeting, True,
-                          args.max_seconds, log)
-        result["inbound"] = True
-        result["caller_hash"] = _caller_hash(
-            uri_of(invite.header("from")) or "")
-    else:
-        # Outbound: reuse SipClient.call plumbing is batch-only, so place
-        # the INVITE here with the same auth handling via a greeting file
-        # is not possible; use listen-style manual INVITE.
-        result = outbound(client, cfg, args, log)
-
-    with open("conversation.jsonl", "w") as f:
-        for turn in log:
-            f.write(json.dumps(turn, ensure_ascii=False) + "\n")
-    print(json.dumps(result))
-    return 0 if result.get("answered") else 2
-
-
-def outbound(client, cfg, args, log):
-    target = cfg["target"]
-    if not target.startswith("sip:"):
-        target = f"sip:{target}" if "@" in target else \
-            f"sip:{target}@{client.domain}"
-    # Provisional Call to allocate RTP port for SDP; remote filled later.
-    call = Call(client, "0.0.0.0", 9, "PCMU")
-    media_ip, media_port = call.media_address()
-    sdp = build_sdp(client.username, media_ip, media_port)
-    timer_headers = {"Supported": "timer",
-                     "Session-Expires": "180;refresher=uac", "Min-SE": "90"}
-    invite_cseq = client.request("INVITE", target, timer_headers, body=sdp,
-                                 to_uri=target)
-    invite_branch = client.last_branch
-    deadline = time.time() + 60
-    to_tag = None
-    auth_tries = 0
-    while time.time() < deadline:
-        try:
-            msg = client.receive(timeout=max(1, deadline - time.time()))
-        except ConnectionClosed:
-            break
-        if msg is None:
-            break
-        if msg.status in (401, 407):
-            auth_tries += 1
-            if auth_tries > 2:
-                break
-            header = ("Proxy-Authenticate" if msg.status == 407
-                      else "WWW-Authenticate")
-            challenge = msg.header(header)
-            client.request(
-                "ACK", target, to_uri=target,
-                to_tag=client._tag_of(msg.header("to")),
-                cseq=invite_cseq, branch=invite_branch)
-            invite_cseq = client.request(
-                "INVITE", target, timer_headers, body=sdp, to_uri=target,
-                auth=client._auth_for(challenge, "INVITE", target),
-                auth_header=("Proxy-Authorization" if msg.status == 407
-                             else "Authorization"))
-            invite_branch = client.last_branch
-            continue
-        if msg.status and 100 <= msg.status < 200:
-            continue
-        if msg.status == 200:
-            to_tag = client._tag_of(msg.header("to"))
-            parsed = parse_sdp_audio(msg.body) \
-                if parse_sdp_audio else None
-            choice = choose_codec(parsed) if parsed else None
-            if not parsed or not choice or not parsed["ip"] \
-                    or not parsed["port"]:
-                print("200 OK with no supported codec/media; BYE",
-                      file=sys.stderr)
-                return {"answered": False, "status": 488,
-                        "reason": "no supported codec in answer"}
-            call.remote = (parsed["ip"], parsed["port"])
-            call.set_codec(*choice)
-            print(f"TIMING codec codec={choice[0]} pt={choice[1]} "
-                  f"rate={call.sample_rate} "
-                  f"aec_available={int(aec_status()[0])} "
-                  f"aec_engine={aec_status()[1] or 'none'}",
-                  file=sys.stderr)
-            seconds, refresher = parse_session_expires(
-                msg.header("session-expires"))
-            call.set_dialog(target, to_tag, sdp,
-                            session_expires=seconds or 180,
-                            refresher=refresher, we_are_uac=True,
-                            remote_contact=uri_of(msg.header("contact")),
-                            route_set=list(reversed(
-                                record_route_set(msg))),
-                            local_tag=client.from_tag)
-            # ACK 2xx: to Contact URI, Route reversed, CSeq = INVITE's.
-            call.dialog_request("ACK", cseq=invite_cseq)
-            result = converse(client, call, args.greeting, True,
-                              args.max_seconds, log)
-            call.send_bye()
-            return result
-        if msg.status and msg.status >= 300:
-            client.request("ACK", target, to_uri=target,
-                           to_tag=client._tag_of(msg.header("to")),
-                           cseq=invite_cseq, branch=invite_branch)
-            return {"answered": False, "status": msg.status,
-                    "reason": msg.reason}
-    return {"answered": False, "reason": "no answer"}
-
-
-if __name__ == "__main__":
-    sys.exit(main())

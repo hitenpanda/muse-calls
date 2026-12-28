@@ -20,17 +20,17 @@ STT-warm, so ask **it** to dial out over MQTT — the phone rings in
 ~2–3 s. Start the turn-1 watcher (§3) **first**, then:
 
 ```bash
-python3 dial_fast.py <session> [--greeting-url "<custom greeting>"]
+python3 dial_fast.py <session> --greeting-text "<live unique greeting>" --greeting-language <en|hi>
 ```
 
-`dial_fast.py` reads the current listener announcement (encrypted MQTT
-heartbeat), publishes an encrypted `dial_request` (session, optional
-custom greeting, max seconds, expiry) and waits a few seconds for its
-`dial_ack`. No ack — listener dead, in a call, or announcement stale —
-falls back to a fresh workflow dispatch with the **same** session.
-Either way the watcher/reply loop below is identical. The request
-expires seconds after sending, so a listener that reaches it after the
-fallback fired drops it: never a double call.
+`dial_fast.py` reads the current listener announcement (retained encrypted
+MQTT heartbeat `<namespace>/listener/current`, stale threshold 90 s; legacy
+private-repo file only if configured), publishes an encrypted `dial_request`
+(session, optional brain-composed `greeting_text` or custom `greeting_url`,
+max seconds, expiry) and waits up to 4 s for its `dial_ack` (`in-call` ack
+falls back immediately). No ack falls back to a fresh workflow dispatch via
+the GitHub Actions REST API (`GITHUB_REPOSITORY` + `GITHUB_TOKEN`, or legacy
+`GITHUB_CALLS_HELPER`) with the **same** session.
 
 Never dial while another call is active (two INVITEs to the same phone
 → busy/486 or a stolen registration). A second dispatch while a call
@@ -107,32 +107,27 @@ On each watcher handoff (transcript JSON):
    say so plainly, do not redispatch blindly. DECLINED / FAILED /
    NO_ANSWER: say so.
 
-## 6. Long-wait contract (exact sequence, once each)
+## 6. Long-wait contract (exact sequence, monotonic from speech-end)
 
 Nothing pre-recorded except the music itself:
 
-- The agent speaks **exactly one live calm-wait line** (live TTS,
-  `--interim`), language-matched to the conversation. Send it as soon as
-  you know the reply will take long — and automatically if no reply
-  audio has started within ~2.5 s of speech end. It plays without
-  closing the turn; the real reply follows on the same turn.
-- No other fillers. No canned clips. No repetition — a repeated filler
-  is a bug, not a feature.
-- **Hold music starts promptly after the calm-wait line finishes, and
-  only then.** No interim line = no music, however slow the turn; a
-  hold/deadline extension alone never starts music. (An earlier
-  auto-timer played music at "random times" on slow normal turns —
-  removed; do not reintroduce it.) Low volume, fade-in, no
-  announcement. Reply arrival or owner speech cuts music instantly;
-  speech over music becomes the next turn.
-- Reply deadline: 30 s normally; hold extends it **once** to a 300 s
+- **`0.0 – 3.0 s`**: silent wait while the reply races to land. Zero fillers,
+  zero music.
+- **`>= 3.0 s`** (`CALL_FILLER_AFTER_S`): runner emits one encrypted
+  `filler_needed` control event (`type="filler_needed"`, no `text`). Send
+  **exactly one unique live calm-wait line** via `--interim`, language-matched
+  to the conversation (never repeated, never `.wav`). It plays without closing
+  the turn; the real reply follows on the same turn.
+- **`>= 8.0 s`** (`CALL_HOLD_MUSIC_AFTER_S`) — or promptly after an early
+  agent-sent `--interim` calm-wait line finishes: hold music fades in softly
+  (low volume, no announcement, never over an active interim line, never on
+  goodbye turns). Reply arrival or owner speech cuts music instantly; speech
+  over music becomes the next turn.
+- Reply deadline: 30 s normally; `--hold` extends it **once** to a 300 s
   cap (not sliding).
-- Agent side: the moment a check will take long, send the interim line
-  (that is what arms music after it) **and** hold to extend the
-  deadline; hold alone only buys time. Then work, then send the real
-  reply — music stops, reply plays immediately. If thinking itself will
-  exceed ~8 s, a short real interim line (acknowledgement or the one
-  clarifying question) beats music. Never 30 s of silence.
+- Agent side: on `filler_needed` or the moment a check will take long, send
+  one unique `--interim` line; add `--hold` if work may exceed 30 s. Never
+  30 s of silence.
 
 ## 7. Goodbye — live sign-off, end the call
 

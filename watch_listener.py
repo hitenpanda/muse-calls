@@ -52,6 +52,7 @@ Robustness (2026-12-27 reliability pass):
 """
 import argparse
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -59,19 +60,24 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mqtt_relay import MqttRelay, topic, unique_client_id  # noqa: E402
+from mqtt_relay import (MqttRelay, control_topic, query_control,
+                        topic, unique_client_id)  # noqa: E402
 from watcher_contract import (  # noqa: E402
     TurnCollector, agent_timing, ensure_key_cache_perms)
 
-GITHUB_CALLS = (Path.home() / "workspace/custom-connectors/"
-                "custom.github-actions-calls/bin/github_calls.py")
-# A listen window waits 25 min from announcement; older than this
-# cannot still be listening (in-call resume passes session explicitly
-# and is exempt).
-STALE_ANNOUNCE_SECONDS = 35 * 60
+GITHUB_CALLS = Path(os.environ.get(
+    "GITHUB_CALLS_HELPER",
+    Path.home() / "workspace/custom-connectors/"
+    "custom.github-actions-calls/bin/github_calls.py"))
+# Listener refreshes its announcement every <=60s while idle;
+# older than 120s means stalled/dead (missed 2 heartbeats).
+# In-call resume passes session explicitly and is exempt.
+STALE_ANNOUNCE_SECONDS = 120
 
 
 def gh_get(path):
+    if not GITHUB_CALLS.exists():
+        return None
     try:
         out = subprocess.run(
             [sys.executable, str(GITHUB_CALLS), "get-file", path],
@@ -85,7 +91,19 @@ def gh_get(path):
 
 
 def current_session_info():
-    """(session, announced_epoch_or_None) from the private repo."""
+    """(session, announced_epoch_or_None). Checks retained encrypted
+    MQTT first (single-repo), then legacy private-repo file."""
+    try:
+        import mqtt_crypto
+        key = mqtt_crypto.load_key_agent()
+        if key:
+            data = query_control("discover", "who_is_listening", key,
+                                 timeout=2.0, retained_name="current")
+            if isinstance(data, dict) and data.get("session"):
+                ts = float(data["ts"]) if data.get("ts") else None
+                return str(data["session"]), ts
+    except Exception:  # noqa: BLE001 - fall back cleanly
+        pass
     text = gh_get("relay/current-session.txt")
     if not text:
         return None, None
@@ -175,6 +193,11 @@ class Watcher:
             raw, key=mqtt_crypto.load_key_agent())
         if payload is None:
             return  # undecryptable / fake plaintext: drop
+        if payload.get("type") == "filler_needed":
+            agent_timing("filler_needed_received", self.session,
+                         payload.get("turn"),
+                         elapsed_s=payload.get("elapsed_s", -1))
+            return
         if payload.get("type") == "status":
             if payload.get("status") == "ended":
                 self.ended.set()

@@ -1,0 +1,91 @@
+name: CI (integrity & optional tests)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install native audio libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libopus0 libspeexdsp1
+
+      - name: Install verification deps
+        run: |
+          python3 -m pip install -q "numpy==1.26.4" PyYAML
+
+      - name: Verify call workflow integrity & syntax
+        run: |
+          python3 - <<'PY'
+          import pathlib, py_compile, sys, yaml
+          p = pathlib.Path(".github/workflows/call.yml")
+          text = p.read_text(encoding="utf-8")
+          assert len(text.encode("utf-8")) > 10000, f"call.yml too small: {len(text)}"
+          data = yaml.safe_load(text)
+          assert "jobs" in data and "call" in data["jobs"], "call.yml missing jobs.call"
+          py_files = sorted(pathlib.Path(".").glob("*.py"))
+          for f in py_files:
+              py_compile.compile(str(f), doraise=True)
+          print(f"OK: call.yml ({len(text.encode('utf-8'))}B), compiled {len(py_files)} python files")
+          PY
+
+      - name: Core import & audio-lib smoke check
+        run: |
+          python3 - <<'PY'
+          import aec, converse, dial_fast, goodbye, mqtt_crypto, mqtt_relay
+          import opus_media, relay, screening, sip_client, stream_reply
+          import stt_backend, watch_listener, watch_turn, watcher_contract
+          assert opus_media.OPUS_AVAILABLE, "libopus unavailable"
+          assert aec.refresh_aec_availability(), "SpeexDSP AEC unavailable"
+          print(f"OK: opus={opus_media.OPUS_VERSION} aec={aec.AEC_ENGINE}")
+          PY
+
+      - name: Run local test suite (if tracked)
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python3 - <<'PY'
+          import pathlib, subprocess, sys, time
+          skip = {"test_relay_sim.py"}  # hits live broker.emqx.io
+          tests = sorted(p for p in pathlib.Path(".").glob("test_*.py")
+                         if p.name not in skip)
+          if not tests:
+              print("No test_*.py tracked in repo (plug-and-play mode); smoke checks passed.")
+              raise SystemExit(0)
+          failed = []
+          for t in tests:
+              t0 = time.monotonic()
+              proc = subprocess.run([sys.executable, str(t)],
+                                    capture_output=True, text=True)
+              dt = time.monotonic() - t0
+              if proc.returncode == 0:
+                  print(f"PASS   {t.name} ({dt:.1f}s)")
+              else:
+                  print(f"FAIL({proc.returncode}) {t.name} ({dt:.1f}s)")
+                  for line in (proc.stdout + "\n" + proc.stderr).splitlines()[-25:]:
+                      print("  ", line)
+                  failed.append(t.name)
+          print(f"\nSummary: {len(tests) - len(failed)}/{len(tests)} passed")
+          if failed:
+              raise SystemExit(f"Failed tests: {failed}")
+          PY

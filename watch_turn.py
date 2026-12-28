@@ -61,6 +61,7 @@ AGENT_TIMING stderr lines carry stage timestamps only.
 import argparse
 import base64
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -73,13 +74,17 @@ from watcher_contract import (  # noqa: E402
     TurnCollector, agent_timing, ensure_key_cache_perms,
     stale_check)
 
-GITHUB_CALLS = (Path.home() / "workspace/custom-connectors/"
-                "custom.github-actions-calls/bin/github_calls.py")
+GITHUB_CALLS = Path(os.environ.get(
+    "GITHUB_CALLS_HELPER",
+    Path.home() / "workspace/custom-connectors/"
+    "custom.github-actions-calls/bin/github_calls.py"))
 
 
 def _github_put_end_marker(session, turn):
     """GitHub fallback for end_call: relay/<session>/reply-<turn>.end
     marker beside the WAV (runner checks MQTT flag primarily)."""
+    if not GITHUB_CALLS.exists():
+        return
     try:
         import tempfile
         with tempfile.NamedTemporaryFile("w", suffix=".end",
@@ -96,6 +101,9 @@ def _github_put_end_marker(session, turn):
 
 
 def _github_put_reply(session, turn, wav_path, results):
+    if not GITHUB_CALLS.exists():
+        results["github"] = "disabled"
+        return
     started = time.time()
     try:
         out = subprocess.run(
@@ -246,6 +254,9 @@ def auto_greet(session, payload, mqtt_holder=None):
     line = (payload.get("suggested_line") or "").strip()
     if not line or payload.get("mode") == "screening":
         return None
+    if (not payload.get("agent_composed")
+            and os.environ.get("AUTO_GREET_ALLOW_SUGGESTED", "1") == "0"):
+        return None
     lang = payload.get("suggested_language") or "hi"
     turn = payload.get("turn", 1)
     agent_timing("auto_greet_start", session, turn)
@@ -271,7 +282,8 @@ def auto_greet(session, payload, mqtt_holder=None):
 
 
 def watch(session, turn, timeout, use_github=True,
-          allow_replay=False, auto_greet_enabled=True):
+          allow_replay=False, auto_greet_enabled=True,
+          on_filler_needed=None):
     ensure_key_cache_perms()
     deadline = time.time() + timeout
     found = threading.Event()
@@ -282,7 +294,7 @@ def watch(session, turn, timeout, use_github=True,
     ensure_warm_sender()
     mqtt_holder = {"mqtt": None}
     auto_greet_state = {"done": False, "stats": None}
-    if use_github:
+    if use_github and GITHUB_CALLS.exists():
         threading.Thread(
             target=github_fallback,
             args=(session, turn, collector, found, deadline),
@@ -300,6 +312,16 @@ def watch(session, turn, timeout, use_github=True,
             raw, key=mqtt_crypto.load_key_agent())
         if data is None:
             return  # undecryptable / fake plaintext: drop
+        if data.get("type") == "filler_needed":
+            agent_timing("filler_needed_received", session,
+                         data.get("turn"),
+                         elapsed_s=data.get("elapsed_s", -1))
+            if on_filler_needed is not None:
+                try:
+                    on_filler_needed(data)
+                except Exception:  # noqa: BLE001 - never break watch
+                    pass
+            return
         if data.get("type") == "status":
             if data.get("status") in ("ended", "busy", "declined",
                                       "failed", "no-answer") \

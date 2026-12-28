@@ -95,6 +95,9 @@ jobs:
         env:
           PRIVATE_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
           PRIVATE_REPO: ${{ vars.PRIVATE_REPO }}
+          MQTT_KEY_HEX: ${{ secrets.MQTT_KEY_HEX }}
+          MQTT_NAMESPACE: ${{ vars.MQTT_NAMESPACE }}
+          MQTT_BROKER: ${{ vars.MQTT_BROKER }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_CHAIN: ${{ inputs.chain }}
@@ -107,20 +110,32 @@ jobs:
           import base64, json, os, time, urllib.request, urllib.error
 
           def heartbeat():
-              req = urllib.request.Request(
-                  "https://api.github.com/repos/"
-                  f"{os.environ['PRIVATE_REPO']}/contents/"
-                  "relay/listener-chain.json")
-              req.add_header("Authorization",
-                             "Bearer " + os.environ["PRIVATE_TOKEN"])
-              req.add_header("Accept", "application/vnd.github+json")
+              priv = os.environ.get("PRIVATE_REPO", "").strip()
+              ptok = os.environ.get("PRIVATE_TOKEN", "").strip()
+              if priv and ptok:
+                  req = urllib.request.Request(
+                      f"https://api.github.com/repos/{priv}/contents/"
+                      "relay/listener-chain.json")
+                  req.add_header("Authorization", "Bearer " + ptok)
+                  req.add_header("Accept", "application/vnd.github+json")
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          data = json.loads(r.read())
+                      return json.loads(base64.b64decode(data["content"]))
+                  except Exception as exc:
+                      print(f"heartbeat repo read: {exc}")
               try:
-                  with urllib.request.urlopen(req, timeout=30) as r:
-                      data = json.loads(r.read())
-                  return json.loads(base64.b64decode(data["content"]))
-              except Exception as exc:  # 404 = no chain yet; else log
-                  print(f"heartbeat read: {exc}")
-                  return None
+                  import mqtt_crypto
+                  from mqtt_relay import query_control
+                  key = mqtt_crypto.parse_key_hex(
+                      os.environ.get("MQTT_KEY_HEX", ""))
+                  if key:
+                      return query_control(
+                          "chain-discover", "chain_query", key,
+                          timeout=2.5, retained_name="chain")
+              except Exception as exc:
+                  print(f"heartbeat mqtt read: {exc}")
+              return None
 
           mode = os.environ.get("INPUT_MODE") or "listen-relay"
           chain = mode == "listen-relay" and (
@@ -172,6 +187,9 @@ jobs:
         env:
           PRIVATE_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
           PRIVATE_REPO: ${{ vars.PRIVATE_REPO }}
+          MQTT_KEY_HEX: ${{ secrets.MQTT_KEY_HEX }}
+          MQTT_NAMESPACE: ${{ vars.MQTT_NAMESPACE }}
+          MQTT_BROKER: ${{ vars.MQTT_BROKER }}
           GH_TOKEN: ${{ github.token }}
           THIS_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
@@ -179,11 +197,11 @@ jobs:
           python3 - <<'PY'
           import base64, json, os, time, urllib.request, urllib.error
 
-          PRIV = os.environ["PRIVATE_REPO"]
-          PTOK = os.environ["PRIVATE_TOKEN"]
+          PRIV = os.environ.get("PRIVATE_REPO", "").strip()
+          PTOK = os.environ.get("PRIVATE_TOKEN", "").strip()
           HB_PATH = "relay/listener-chain.json"
-          DELAY = 1260  # successor wakes 21m from now, registers
-                        # ~2-3m before this window's wait expires
+          DELAY = 1080  # successor wakes 18m from now, registers
+                        # ~7m before this 25m window expires (overlap)
 
           def api(method, repo, path, token, body=None):
               req = urllib.request.Request(
@@ -207,13 +225,25 @@ jobs:
                       return e.code, {"raw": raw[:200].decode("utf-8", "replace")}
 
           def read_hb():
-              status, data = api("GET", PRIV, f"/contents/{HB_PATH}", PTOK)
-              if status != 200:
-                  return None
+              if PRIV and PTOK:
+                  status, data = api("GET", PRIV, f"/contents/{HB_PATH}", PTOK)
+                  if status == 200:
+                      try:
+                          return json.loads(base64.b64decode(data["content"]))
+                      except Exception:
+                          pass
               try:
-                  return json.loads(base64.b64decode(data["content"]))
+                  import mqtt_crypto
+                  from mqtt_relay import query_control
+                  key = mqtt_crypto.parse_key_hex(
+                      os.environ.get("MQTT_KEY_HEX", ""))
+                  if key:
+                      return query_control(
+                          "chain-discover", "chain_query", key,
+                          timeout=2.5, retained_name="chain")
               except Exception:
-                  return None
+                  pass
+              return None
 
           def write_hb(next_wake):
               payload = {"chain_id": os.environ["CHAIN_ID"],
@@ -221,6 +251,23 @@ jobs:
                          "run_id": os.environ["RUN_ID"],
                          "dispatched_at": int(time.time()),
                          "next_wake": int(next_wake)}
+              ok = False
+              try:
+                  import mqtt_crypto
+                  from mqtt_relay import MqttRelay, control_topic, unique_client_id
+                  key = mqtt_crypto.parse_key_hex(
+                      os.environ.get("MQTT_KEY_HEX", ""))
+                  if key:
+                      wire = mqtt_crypto.wrap(payload, key=key)
+                      m = MqttRelay(client_id=unique_client_id("muse-chain-hb"),
+                                    clean_session=True).connect()
+                      ok = m.publish_json(control_topic("chain"), wire,
+                                          retain=True, qos=1, wait_ack=True)
+                      m.close()
+              except Exception as exc:
+                  print(f"mqtt heartbeat write: {exc}")
+              if not (PRIV and PTOK):
+                  return ok
               for _ in range(3):
                   status, data = api("GET", PRIV,
                                      f"/contents/{HB_PATH}", PTOK)
@@ -236,7 +283,7 @@ jobs:
                       return True
                   print(f"heartbeat write -> {status} {data.get('message')}")
                   time.sleep(2)
-              return False
+              return ok
 
           # Post-sleep re-check: a duplicate chain that slept while
           # another chain took over dies here instead of registering.
@@ -259,7 +306,10 @@ jobs:
           # Heartbeat first so cron/duplicates see the successor is
           # due; reset it if the dispatch ultimately fails so the
           # cron backup adopts a fresh chain instead of waiting.
-          write_hb(now + DELAY)
+          next_wake_ts = int(now + DELAY)
+          write_hb(next_wake_ts)
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"CHAIN_NEXT_WAKE={next_wake_ts}\n")
           inputs = {"mode": "listen-relay", "session": "",
                     "max_seconds": "2700", "wait_seconds": "1500",
                     "chain": "1", "chain_id": os.environ["CHAIN_ID"],
@@ -401,6 +451,9 @@ jobs:
           PRIVATE_REPO: ${{ vars.PRIVATE_REPO }}
           PRIVATE_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
           ANNOUNCE_SESSION: '1'  # relay.py only announces in listen mode
+          CHAIN_ID: ${{ env.CHAIN_ID }}
+          CHAIN_SLOT: ${{ env.CHAIN_SLOT }}
+          CHAIN_NEXT_WAKE: ${{ env.CHAIN_NEXT_WAKE }}
           STT_BACKEND: ${{ vars.STT_BACKEND || 'whisper' }}
           GITHUB_FALLBACK_PRIVATE_ONLY: '1'
           OWNER_NAME: ${{ vars.OWNER_NAME }}
@@ -411,8 +464,15 @@ jobs:
           SIP_TARGET: ${{ secrets.SIP_TARGET }}
           MQTT_KEY_HEX: ${{ secrets.MQTT_KEY_HEX }}
           MQTT_NAMESPACE: ${{ vars.MQTT_NAMESPACE }}
+          MQTT_BROKER: ${{ vars.MQTT_BROKER }}
           MQTT_REQUIRE_KEY: ${{ vars.MQTT_REQUIRE_KEY }}
           STT_FINAL: ${{ vars.STT_FINAL }}
+          STT_FINAL_BUDGET_S: ${{ vars.STT_FINAL_BUDGET_S }}
+          STT_LANGUAGE: ${{ vars.STT_LANGUAGE }}
+          STT_PROMPT_MODE: ${{ vars.STT_PROMPT_MODE }}
+          STT_SEGMENT_FRAMES: ${{ vars.STT_SEGMENT_FRAMES }}
+          CALL_FILLER_AFTER_S: ${{ vars.CALL_FILLER_AFTER_S }}
+          CALL_HOLD_MUSIC_AFTER_S: ${{ vars.CALL_HOLD_MUSIC_AFTER_S }}
         run: |
           # Ring-gap trim: pip install was 9.4s before INVITE
           # (out-nx4vd9) but faster-whisper/numpy/sherpa are only
