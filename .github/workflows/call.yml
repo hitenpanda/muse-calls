@@ -1,8 +1,12 @@
-name: Corry calls Hiten (24/7 listener)
+name: Muse calls (24/7 listener)
 
 # Public runner repo: code + greeting/filler audio only. Transcripts,
-# status and replies are committed to the PRIVATE corry-calls repo via
-# PRIVATE_TOKEN (see relay.py private-file routing). Never add steps
+# status and replies are committed to the PRIVATE repo named by
+# vars.PRIVATE_REPO via secrets.PRIVATE_TOKEN (relay.py routing).
+# Owner/agent identity is config only: vars.OWNER_NAME /
+# vars.AGENT_NAME / vars.OWNER_TTS_NAME[_HI], secrets.SIP_* /
+# secrets.SIP_ALLOWLIST / secrets.MQTT_KEY_HEX, vars.MQTT_NAMESPACE.
+# Generic defaults work for a fork with none of the vars set. Never add steps
 # that upload recordings/transcripts as artifacts here — artifacts on
 # a public repo are not private.
 #
@@ -90,7 +94,7 @@ jobs:
       - name: Chain gate (pre-sleep dedupe)
         env:
           PRIVATE_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
-          PRIVATE_REPO: hitenpanda/corry-calls
+          PRIVATE_REPO: ${{ vars.PRIVATE_REPO }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_CHAIN: ${{ inputs.chain }}
@@ -167,7 +171,7 @@ jobs:
         if: env.CHAIN == '1' && env.SKIP != '1'
         env:
           PRIVATE_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
-          PRIVATE_REPO: hitenpanda/corry-calls
+          PRIVATE_REPO: ${{ vars.PRIVATE_REPO }}
           GH_TOKEN: ${{ github.token }}
           THIS_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
@@ -296,7 +300,7 @@ jobs:
           if not session:
               # Random session per run (audit A15): never derived
               # from a time window, so two dispatches can never
-              # share topics/files. Corry learns it from
+              # share topics/files. The agent learns it from
               # relay/current-session.txt in the PRIVATE repo
               # (relay.py announces). Resolved after the successor
               # sleep, not at dispatch time.
@@ -321,6 +325,7 @@ jobs:
           SIP_USERNAME: ${{ secrets.SIP_USERNAME }}
           SIP_PASSWORD: ${{ secrets.SIP_PASSWORD }}
           SIP_TARGET: ${{ secrets.SIP_TARGET }}
+          AGENT_NAME: ${{ vars.AGENT_NAME }}
         run: |
           python3 - <<'PY'
           import json, os
@@ -329,7 +334,7 @@ jobs:
               "password": os.environ["SIP_PASSWORD"],
               "domain": "sip.linphone.org",
               "target": os.environ["SIP_TARGET"],
-              "display_name": "Corry",
+              "display_name": os.environ.get("AGENT_NAME") or "Muse",
               "transport": "tls",
           }
           with open("config.json", "w") as f:
@@ -356,7 +361,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: corry-pip-v1
+          key: muse-calls-pip-v1
 
       - name: Cache relay models (listen only)
         if: env.SKIP != '1' && env.MODE == 'listen-relay'
@@ -364,12 +369,12 @@ jobs:
         with:
           path: |
             ~/.cache/huggingface
-            ~/.cache/corry-stt
-          key: corry-models-v1
-          restore-keys: corry-relay-v2
+            ~/.cache/muse-calls-stt
+          key: muse-calls-models-v1
+          restore-keys: muse-calls-relay-v2
 
       - name: Ensure libopus + libspeexdsp (AEC)
-        if: env.SKIP != '1' && contains(env.MODE, 'relay')
+        if: env.SKIP != '1' && (contains(env.MODE, 'relay') || env.MODE == 'stt-test')
         run: |
           # libspeexdsp1: SpeexDSP AEC, BSD-3-Clause (Xiph), tested
           # 1.2.1.  If install fails, aec.py falls back to the legacy
@@ -383,16 +388,31 @@ jobs:
             (sudo apt-get update -qq && \
              sudo apt-get install -y -qq libopus0 libspeexdsp1) || true
           python3 -c "import opus_media; print('opus:', opus_media.OPUS_AVAILABLE, opus_media.OPUS_VERSION)"
-          python3 -c "import aec; print('aec_available:', int(aec.AEC_AVAILABLE), 'aec_engine:', aec.AEC_ENGINE)"
+          # NOTE: numpy arrives via background pip later, so this
+          # import-time probe may read aec_available=0; the real
+          # check is aec.refresh_aec_availability() after pip
+          # (relay VAD loop + stt-test assert it).
+          python3 -c "import aec; print('aec_available_at_import:', int(aec.AEC_AVAILABLE), 'aec_engine:', aec.AEC_ENGINE)"
 
-      - name: Relay call to Corry
+      - name: Relay call
         if: env.SKIP != '1' && contains(env.MODE, 'relay')
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          PRIVATE_REPO: hitenpanda/corry-calls
+          PRIVATE_REPO: ${{ vars.PRIVATE_REPO }}
           PRIVATE_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
           ANNOUNCE_SESSION: '1'  # relay.py only announces in listen mode
           STT_BACKEND: ${{ vars.STT_BACKEND || 'whisper' }}
+          GITHUB_FALLBACK_PRIVATE_ONLY: '1'
+          OWNER_NAME: ${{ vars.OWNER_NAME }}
+          AGENT_NAME: ${{ vars.AGENT_NAME }}
+          OWNER_TTS_NAME: ${{ vars.OWNER_TTS_NAME }}
+          OWNER_TTS_NAME_HI: ${{ vars.OWNER_TTS_NAME_HI }}
+          SIP_ALLOWLIST: ${{ secrets.SIP_ALLOWLIST }}
+          SIP_TARGET: ${{ secrets.SIP_TARGET }}
+          MQTT_KEY_HEX: ${{ secrets.MQTT_KEY_HEX }}
+          MQTT_NAMESPACE: ${{ vars.MQTT_NAMESPACE }}
+          MQTT_REQUIRE_KEY: ${{ vars.MQTT_REQUIRE_KEY }}
+          STT_FINAL: ${{ vars.STT_FINAL }}
         run: |
           # Ring-gap trim: pip install was 9.4s before INVITE
           # (out-nx4vd9) but faster-whisper/numpy/sherpa are only
@@ -461,6 +481,8 @@ jobs:
           user_site = site.getusersitepackages()
           sys.path = [p for p in sys.path if p != user_site]
           print("stripped user site from sys.path:", user_site)
+          import aec
+          print("aec_available pre-sentinel:", int(aec.AEC_AVAILABLE))
           try:
               import faster_whisper  # noqa
               print("pre-sentinel import: already available")
@@ -475,6 +497,12 @@ jobs:
           print("pip sentinel seen")
           from relay import ensure_pip_packages_visible
           ensure_pip_packages_visible()
+          # AEC lazy-load proof: imported before pip landed, must
+          # flip available now that numpy is installed.
+          if not aec.refresh_aec_availability():
+              raise SystemExit(
+                  "STT-TEST FAIL: aec_available=0 after pip sentinel")
+          print("aec_available=1 aec_engine:", aec.AEC_ENGINE)
           import numpy as np
           from faster_whisper import WhisperModel
           print("imports OK after sentinel:", np.__version__)
