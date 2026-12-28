@@ -1716,10 +1716,24 @@ class SegmentStt:
                         self._finalized_max_seg = seg_id
             if future is not None:
                 try:
-                    text, lang = future.result(timeout=20)
-                except Exception:  # noqa: BLE001
-                    log_timing("stt_join_timeout")
-                    text, lang = "", language
+                    # 90s, not 20: first turn may wait on cold STT
+                    # load (pip+model download on fallback runner).
+                    # Discarding here loses his speech permanently
+                    # (out-lvrfly class); a late transcript beats none.
+                    text, lang = future.result(timeout=90)
+                except Exception as exc:  # noqa: BLE001
+                    log_timing("stt_join_error",
+                               error=type(exc).__name__)
+                    # Retry once synchronously: STT load may have
+                    # succeeded since the tentative failed.
+                    try:
+                        text, lang = self._transcribe(pcm)
+                        log_timing("stt_join_retry_ok",
+                                   chars=len(text.strip()))
+                    except Exception as exc2:  # noqa: BLE001
+                        log_timing("stt_join_retry_failed",
+                                   error=type(exc2).__name__)
+                        text, lang = "", language
             else:
                 text, lang = self._transcribe(pcm)
             if text.strip():
@@ -1814,6 +1828,7 @@ def main():
     # ~10x slower and loops — never force hi), beam=1,
     # without_timestamps, temperature=0 (tested identical output).
     stt_holder = {}
+    stt_ready = threading.Event()  # set when ANY whisper tier usable
     stt_model_name = os.environ.get("STT_MODEL", "small")
     stt_language = os.environ.get("STT_LANGUAGE", "en")
     if stt_language == "hi":
@@ -1841,32 +1856,60 @@ def main():
         if sentinel:
             deadline = time.time() + 180
             while not os.path.exists(sentinel) \
+                    and not os.path.exists(sentinel + ".failed") \
                     and time.time() < deadline:
                 time.sleep(0.25)
             log_timing("pip_sentinel",
-                       ready=int(os.path.exists(sentinel)))
+                       ready=int(os.path.exists(sentinel)),
+                       failed=int(os.path.exists(
+                           sentinel + ".failed")))
         try:
-            from faster_whisper import WhisperModel
+            # CRITICAL (out-lvrfly 2026-12-28): pip installs
+            # faster-whisper in the BACKGROUND after this process
+            # started. Python's finder caches site-packages
+            # directory listings from before the install, so a
+            # plain import raises ModuleNotFoundError forever --
+            # greeting fine, every utterance 0 chars, silence.
+            # Invalidate caches and retry the import until pip's
+            # install is actually visible.
+            import importlib
+            WhisperModel = None
+            import_deadline = time.time() + 120
+            while True:
+                importlib.invalidate_caches()
+                try:
+                    from faster_whisper import WhisperModel
+                    break
+                except ImportError:
+                    if time.time() >= import_deadline:
+                        raise
+                    time.sleep(1.0)
             started = time.time()
-            stt_holder["model"] = WhisperModel(
-                stt_model_name, device="cpu", compute_type="int8",
-                cpu_threads=2, num_workers=2)  # parallel segment decode
-            # Fast streaming tier (2026-12-28 on-the-go STT): base
-            # decodes ~3x faster than small at near-fixed cost per
-            # chunk (measured VM: base 2.4-3.0s vs small 6.7-8.0s
-            # for 2-8.5s Hinglish chunks). Streaming segments use
-            # base so partials/final land fast; small rescues
-            # empty/low-confidence segments only.
+            # Base (fast) tier FIRST: usable STT in seconds, small
+            # rescue loads after. Previously small loaded first
+            # and transcribe() joined the whole thread, so a cold
+            # fallback runner had no STT for the first turns.
             fast_name = os.environ.get("STT_FAST_MODEL", "base")
             if fast_name != stt_model_name:
                 try:
                     stt_holder["fast"] = WhisperModel(
                         fast_name, device="cpu", compute_type="int8",
                         cpu_threads=2, num_workers=2)
+                    stt_ready.set()
                     log_timing("stt_fast_loaded", model=fast_name)
                 except Exception as exc:  # noqa: BLE001
                     print(f"fast STT load failed, using main: "
                           f"{type(exc).__name__}", file=sys.stderr)
+            stt_holder["model"] = WhisperModel(
+                stt_model_name, device="cpu", compute_type="int8",
+                cpu_threads=2, num_workers=2)  # parallel segment decode
+            stt_ready.set()
+            # Fast streaming tier (2026-12-28 on-the-go STT): base
+            # decodes ~3x faster than small at near-fixed cost per
+            # chunk (measured VM: base 2.4-3.0s vs small 6.7-8.0s
+            # for 2-8.5s Hinglish chunks). Streaming segments use
+            # base so partials/final land fast; small rescues
+            # empty/low-confidence segments only.
             # Warm up BOTH models so the first live streaming segment
             # (base) and any rescue (small) never pay lazy-init.
             try:
@@ -2001,6 +2044,7 @@ def main():
 
     def _transcribe_whisper(audio):
         fast = stt_holder.get("fast")
+        text = ""
         if fast is not None:
             text, conf = _decode(fast, audio)
             if text and (conf is None or conf >= -0.95):
@@ -2018,7 +2062,12 @@ def main():
             log_timing("stt_rescue_small", chars=len(text),
                        conf=round(conf, 2) if conf is not None else -9)
         # Rescue tier: small model, wider beam (accuracy over the
-        # ~0.3s extra; only on low-confidence segments).
+        # ~0.3s extra; only on low-confidence segments). While
+        # small is still loading (cold fallback), fast result --
+        # even empty/low-conf -- beats raising and losing speech.
+        if "model" not in stt_holder:
+            return (text if fast is not None else ""), \
+                guess_language(text if fast is not None else "")
         text, _conf = _decode(stt_holder["model"], audio, beam=3)
         return text, guess_language(text)
 
@@ -2030,9 +2079,12 @@ def main():
         very low confidence (avg_logprob < -1.2). With
         STT_BACKEND=parakeet, segments decode on Parakeet and any
         failure falls back to whisper (TIMING stt_backend=)."""
+        import importlib
+        importlib.invalidate_caches()  # numpy may be pip-installed late too
         import numpy as np
-        stt_thread.join(timeout=60)
-        if "model" not in stt_holder:
+        if not stt_ready.is_set():
+            stt_ready.wait(timeout=120)
+        if "model" not in stt_holder and "fast" not in stt_holder:
             raise RuntimeError(
                 f"STT unavailable: {stt_holder.get('error', 'timeout')}")
         audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) \
