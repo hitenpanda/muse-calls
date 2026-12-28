@@ -1,0 +1,125 @@
+[
+ {
+  "id": "short_limit",
+  "kind": "short_hinglish",
+  "lang": "hi",
+  "text": "Corry, mera limit kitna use hua hai?",
+  "keywords": [
+   "corry",
+   "limit",
+   "kitna",
+   "hua"
+  ],
+  "file": "short_limit.wav",
+  "duration_s": 2.717
+ },
+ {
+  "id": "short_sheet",
+  "kind": "short_hinglish",
+  "lang": "hi",
+  "text": "Sheet check karke batao, duplicates kitne hain?",
+  "keywords": [
+   "sheet",
+   "check",
+   "karke",
+   "batao",
+   "kitne"
+  ],
+  "file": "short_sheet.wav",
+  "duration_s": 3.081
+ },
+ {
+  "id": "short_call",
+  "kind": "short_hinglish",
+  "lang": "hi",
+  "text": "Hiten ko kal subah das baje call karna hai, bhoolna mat.",
+  "keywords": [
+   "hiten",
+   "kal",
+   "subah",
+   "karna"
+  ],
+  "file": "short_call.wav",
+  "duration_s": 4.066
+ },
+ {
+  "id": "medium_codeswitch",
+  "kind": "medium_10_15s",
+  "lang": "hi",
+  "text": "Corry, kal wali sheet mein duplicates check karo, phir Hiten ko batao ki limit kitna bacha hai, aur meeting ka time bhi confirm kar do, kyunki university mein sponsorship wala kaam bhi pending hai.",
+  "keywords": [
+   "corry",
+   "sheet",
+   "check",
+   "karo",
+   "hiten",
+   "batao",
+   "limit",
+   "kitna",
+   "confirm",
+   "kar"
+  ],
+  "file": "medium_codeswitch.wav",
+  "duration_s": 10.934
+ },
+ {
+  "id": "tech_en",
+  "kind": "english_technical",
+  "lang": "en",
+  "text": "Corry, check the GitHub Actions workflow, the faster whisper segment latency, the Opus jitter buffer, and the Linphone registration for Hiten.",
+  "keywords": [
+   "corry",
+   "github",
+   "workflow",
+   "whisper",
+   "opus",
+   "linphone",
+   "hiten"
+  ],
+  "file": "tech_en.wav",
+  "duration_s": 9.033
+ },
+ {
+  "id": "long_monologue",
+  "kind": "long_40_50s",
+  "lang": "hi",
+  "text": "Corry, suno, kal subah mujhe university jaana hai aur uske pehle teen kaam karne hain. Pehla, sheet mein jo duplicates hain unko check karke Hiten ko batao ki total kitne students ne form bhara hai. Dusra, mera limit kitna use hua hai aur kitna bacha hai, ye bhi confirm kar do. Teesra, sponsorship wali team ko call karke meeting ka time fix karna hai, kyunki festival ke liye paisa time par nahi aaya toh problem ho jayegi. Aur haan, train ki ticket bhi dekh lena, Kolkata se Chandigarh wali, kyunki ghar jaane ka plan agle hafte ka hai. Aur kal ki meeting se pehle mujhe saari details ek saath chahiye, taaki main bina ruke kaam shuru kar sakun aur koi confusion na rahe. Ye sab kaam aaj raat tak ho jaana chahiye, samajh gayi na?",
+  "keywords": [
+   "corry",
+   "kal",
+   "subah",
+   "sheet",
+   "check",
+   "karke",
+   "hiten",
+   "batao",
+   "kitne",
+   "limit",
+   "kitna",
+   "confirm",
+   "kar",
+   "karna",
+   "samajh"
+  ],
+  "file": "long_monologue.wav",
+  "duration_s": 44.974
+ },
+ {
+  "id": "silence",
+  "kind": "silence",
+  "lang": null,
+  "text": "",
+  "keywords": [],
+  "file": "silence.wav",
+  "duration_s": 3.0
+ },
+ {
+  "id": "noise",
+  "kind": "noise",
+  "lang": null,
+  "text": "",
+  "keywords": [],
+  "file": "noise.wav",
+  "duration_s": 3.0
+ }
+]
