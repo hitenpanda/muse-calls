@@ -17,8 +17,12 @@ the fallback, runner dedupes by turn):
   {"turn": n, "seq": i, "final": bool, "rate": 24000,
    "pcm_b64": "...", "sent_ts": epoch, "end_call": bool?}
 First chunk is published as soon as FIRST_CHUNK_S of audio exists
-(default 0.25s = 12000 raw bytes); later chunks every CHUNK_S
-(0.5s = 24000 raw bytes, ~32KB base64). seq starts at 0. The final
+(default 0.15s = 7200 raw bytes; measured 2026-12-28 the first
+TTS read already carries ~0.28s, so this rarely binds -- it only
+protects against a smaller first upstream block); later chunks
+every CHUNK_S (0.3s, so chunk 1 usually publishes from the same
+first read and playback never underruns waiting for it). seq
+starts at 0. The final
 chunk may be short and carries final=true; if the stream ends
 exactly on a chunk boundary a zero-length final chunk is sent.
 
@@ -62,8 +66,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 TTS = "/opt/hatch/bin/tts"
-FIRST_CHUNK_S = 0.25
-CHUNK_S = 0.5
+FIRST_CHUNK_S = 0.15
+CHUNK_S = 0.3
 RATE_OUT = 24000  # native TTS rate; runner resamples per codec
 BYTES_PER_S_OUT = RATE_OUT * 2  # s16 mono
 
@@ -146,10 +150,15 @@ class StreamReplySender:
 
     def __init__(self, session, turn, publish_fn,
                  first_chunk_s=FIRST_CHUNK_S, chunk_s=CHUNK_S,
-                 end_call=False, before_publish=None, interim=False):
+                 end_call=False, before_publish=None, interim=False,
+                 on_first_chunk=None):
         self.session = session
         self.turn = turn
         self.publish_fn = publish_fn
+        # on_first_chunk(ready_s, wait_ms) fires the instant chunk 0
+        # is actually published (not after the whole stream ends --
+        # the old post-run log made chunk 0 look ~3.9s late live).
+        self.on_first_chunk = on_first_chunk
         self.end_call = end_call
         # before_publish(seq) -> False aborts before that chunk
         # (stale-reply guard re-check); raising also aborts.
@@ -188,6 +197,14 @@ class StreamReplySender:
             self.publish_fn(chunk_topic(self.session), payload)
             if first_chunk_at is None:
                 first_chunk_at = time.monotonic() - started
+                if self.on_first_chunk is not None:
+                    try:
+                        self.on_first_chunk(
+                            first_chunk_ready_at,
+                            round((first_chunk_at
+                                   - first_chunk_ready_at) * 1000))
+                    except Exception:  # noqa: BLE001 - timing only
+                        pass
             seq += 1
 
         for data in pcm24_iter:
@@ -230,6 +247,15 @@ def tts_stream_iter(text, language):
         [TTS, "--text", text, "--language", language,
          "--format", "wav", "--stream"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # Drain stderr concurrently: an undrained PIPE can fill and
+    # stall the TTS process mid-stream (chunk 0 waits on it).
+    err_chunks = []
+    def _drain():
+        try:
+            err_chunks.append(proc.stderr.read() or b"")
+        except Exception:  # noqa: BLE001
+            pass
+    threading.Thread(target=_drain, daemon=True).start()
     while True:
         data = os.read(proc.stdout.fileno(), 65536)
         if not data:
@@ -239,7 +265,7 @@ def tts_stream_iter(text, language):
     if rc != 0:
         raise RuntimeError(
             f"tts stream failed rc={rc}: "
-            f"{proc.stderr.read().decode()[:300]}")
+            f"{b''.join(err_chunks).decode(errors='replace')[:300]}")
 
 
 def write_wav24k(path, pcm24):
@@ -260,7 +286,7 @@ def send_streaming_reply(session, turn, text, language="en",
                          allow_stale=False, mqtt_conn=None,
                          try_warm=True, interim=False):
     """Full agent-side send. Returns stats dict. The name is
-    phoneticised for TTS here (Hittin / हितेन) so no caller can
+    phoneticised for TTS here (Hi-ten / हितेन) so no caller can
     forget; chat text elsewhere keeps "Hiten".
 
     Stale/partial guard (watcher_contract.stale_check) runs before
@@ -288,20 +314,51 @@ def send_streaming_reply(session, turn, text, language="en",
 
     if not _guard():
         return {"stale_aborted": True, "chunks": 0, "turn": turn}
+    # reply_send_start BEFORE warm delegation so the caller's log
+    # always has the start line (the daemon logs its own copy to
+    # .warm-sender.log).
+    agent_timing("reply_send_start", session, turn,
+                 end_call=int(end_call), chars=len(text or ""),
+                 warm_attempt=int(bool(use_mqtt and mqtt_conn is None
+                                       and try_warm)))
     # Warm sender: a long-lived local daemon holding an MQTT
-    # connection (cold connect measured 532-1018ms; critical-path
-    # wait after TTS overlap 3-404ms, 2026-12-28). Used only when
-    # its socket answers; any pre-send failure falls back to the
-    # direct parallel-connect path below. Never used recursively
-    # by the daemon itself (mqtt_conn set / try_warm False).
+    # connection (cold connect measured 532-1018ms, live 2123ms;
+    # critical-path wait after TTS overlap 3-404ms, 2026-12-28).
+    # Used only when its socket answers AND it is not busy; any
+    # pre-send failure (incl. busy) falls back to the direct
+    # parallel-connect path below -- chunk 0 never queues behind
+    # a previous reply or its GitHub fallback. Never used
+    # recursively by the daemon itself (mqtt_conn/try_warm False).
     if use_mqtt and mqtt_conn is None and try_warm:
         warm = _try_warm_sender(session, turn, text, language,
                                 wav_out, use_github, end_call,
                                 allow_stale, interim=interim)
         if warm is not None:
+            # Accurate values, late line: the daemon's own
+            # first_chunk_published fired at publish time in
+            # .warm-sender.log; this copy keeps caller logs whole.
+            agent_timing(
+                "first_chunk_published", session, turn,
+                first_chunk_ready_s=warm.get(
+                    "first_chunk_ready_s") or -1,
+                first_chunk_at_s=warm.get("first_chunk_at_s") or -1,
+                first_chunk_wait_ms=warm.get(
+                    "first_chunk_wait_ms") or -1,
+                warm_sender=1)
             return warm
-    agent_timing("reply_send_start", session, turn,
-                 end_call=int(end_call), chars=len(text or ""))
+        # Auto-ensure: (re)start the daemon for the NEXT reply
+        # while this one goes direct -- a dead/absent daemon must
+        # not make every reply pay a cold connect.
+        ensure_warm_sender()
+    if use_mqtt:
+        # Preload the MQTT key BEFORE TTS: first load in a process
+        # can fetch from GitHub, and that must never sit between
+        # chunk 0 ready and chunk 0 published.
+        try:
+            import mqtt_crypto
+            mqtt_crypto.load_key_agent()
+        except Exception:  # noqa: BLE001 - publish path retries
+            pass
     from goodbye import phoneticize_for_tts
     text = phoneticize_for_tts(text, language)
     mqtt = mqtt_conn
@@ -341,7 +398,12 @@ def send_streaming_reply(session, turn, text, language="en",
         # are handled by the reader thread; waiting would serialize
         # on broker RTT ~60-160ms per chunk).
         def publish_fn(name, payload):
-            mqtt_ready.wait(timeout=15)
+            # Bounded wait: a hung connect must surface as an error
+            # instead of silently eating the whole reply pause.
+            # Warm sender is the normal path; this is only the
+            # cold fallback.
+            if not mqtt_ready.wait(timeout=8):
+                raise TimeoutError("mqtt connect >8s")
             if mqtt_error:
                 raise mqtt_error[0]
             import mqtt_crypto
@@ -359,9 +421,21 @@ def send_streaming_reply(session, turn, text, language="en",
             print(f"[no-mqtt] {name} seq={payload['seq']} "
                   f"final={payload['final']} "
                   f"bytes={len(payload['pcm_b64'])}", file=sys.stderr)
+    def _on_first_chunk(ready_s, wait_ms):
+        # Emitted at actual chunk-0 publish, inside sender.run --
+        # NOT after it (old code logged post-run, ~3.9s after
+        # reply_send_start, hiding the true publish time).
+        agent_timing("first_chunk_published", session, turn,
+                     first_chunk_ready_s=round(ready_s, 3)
+                     if ready_s is not None else -1,
+                     first_chunk_wait_ms=wait_ms,
+                     mqtt_connect_ms=mqtt_timing.get(
+                         "mqtt_connect_ms") or -1,
+                     warm_sender=mqtt_timing.get("warm_sender", 0))
     sender = StreamReplySender(session, turn, publish_fn,
                                end_call=end_call,
-                               before_publish=_guard, interim=interim)
+                               before_publish=_guard, interim=interim,
+                               on_first_chunk=_on_first_chunk)
     agent_timing("tts_start", session, turn)
     try:
         pcm24, stats = sender.run(tts_stream_iter(text, language))
@@ -380,13 +454,9 @@ def send_streaming_reply(session, turn, text, language="en",
             stats["connect_overlap_saved_ms"] = max(
                 0, mqtt_timing["mqtt_connect_ms"]
                 - stats["first_chunk_wait_ms"])
-    agent_timing("first_chunk_published", session, turn,
-                 first_chunk_ready_s=stats.get(
-                     "first_chunk_ready_s") or -1,
-                 first_chunk_wait_ms=stats.get(
-                     "first_chunk_wait_ms") or -1,
-                 mqtt_connect_ms=mqtt_timing.get(
-                     "mqtt_connect_ms") or -1)
+    # first_chunk_published already emitted at publish time by
+    # _on_first_chunk above; do not re-emit here (post-run line
+    # was the misleading ~3.9s timestamp).
     if wav_out:
         write_wav24k(wav_out, pcm24)
     if use_github and wav_out:
@@ -400,13 +470,22 @@ def send_streaming_reply(session, turn, text, language="en",
                        end_call=end_call, allow_stale=allow_stale)
         thread = threading.Thread(target=_fallback, daemon=True)
         thread.start()
-        # Join: a daemon thread would be killed at process exit and
-        # the fallback commit would never land. Watcher for the
-        # next turn is started BEFORE sending (CALLME), so this
-        # join does not delay transcript capture.
-        thread.join(timeout=30)
-        stats["github_fallback"] = "done" if not thread.is_alive() \
-            else "timeout"
+        if mqtt_conn is not None:
+            # Warm-daemon path: NEVER join. The daemon is
+            # long-lived so the thread completes, and joining here
+            # made the NEXT reply's chunk 0 queue behind this
+            # reply's GitHub commit (send_reply joins GitHub up to
+            # 65s itself). Chunk 0 must never wait on GitHub.
+            stats["github_fallback"] = "background"
+        else:
+            # Direct CLI path: join, or process exit kills the
+            # daemon thread and the fallback commit never lands.
+            # Watcher for the next turn starts BEFORE sending
+            # (CALLME), so this join delays no transcript capture;
+            # chunk 0 already published long before this point.
+            thread.join(timeout=30)
+            stats["github_fallback"] = "done" \
+                if not thread.is_alive() else "timeout"
     if mqtt is not None and mqtt_conn is None:
         # brief drain so last chunk leaves before process exit
         time.sleep(0.3)
@@ -420,6 +499,53 @@ def send_streaming_reply(session, turn, text, language="en",
 
 # ----------------------------------------------------------- warm sender
 WARM_SOCKET = Path(__file__).resolve().parent / ".warm-sender.sock"
+WARM_LOG = Path(__file__).resolve().parent / ".warm-sender.log"
+
+
+def _warm_socket_alive():
+    """True if a daemon actually accepts on WARM_SOCKET. A stale
+    socket file (daemon died) must not block respawn forever --
+    the old exists() check did exactly that."""
+    import socket as _socket
+    if not WARM_SOCKET.exists():
+        return False
+    try:
+        with _socket.socket(_socket.AF_UNIX,
+                            _socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.2)
+            sock.connect(str(WARM_SOCKET))
+        return True  # probe: daemon reads EOF, no request made
+    except OSError:
+        return False
+
+
+def ensure_warm_sender(idle_seconds=3600):
+    """Start the warm-sender daemon if absent/dead (detached, log
+    to .warm-sender.log so its AGENT_TIMING lines survive -- they
+    used to go to DEVNULL). Called at watcher start (while the
+    phone rings), before every streaming send, and after any
+    warm-delegation failure, so chunk 0 never pays a cold MQTT
+    connect (live: 2123ms) just because nobody started it.
+    Returns True if a spawn was attempted."""
+    if os.environ.get("WARM_SENDER") == "0":
+        return False
+    if _warm_socket_alive():
+        return False
+    try:
+        WARM_SOCKET.unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        log = open(WARM_LOG, "ab")
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()),
+             "--warm-sender", "--warm-idle-seconds",
+             str(idle_seconds)],
+            stdout=log, stderr=log, start_new_session=True,
+            cwd=str(Path(__file__).resolve().parent))
+        return True
+    except Exception:  # noqa: BLE001 - direct path still works
+        return False
 
 
 def _try_warm_sender(session, turn, text, language, wav_out,
@@ -428,7 +554,10 @@ def _try_warm_sender(session, turn, text, language, wav_out,
     Returns stats dict, or None to fall back to direct send. Only
     pre-send failures fall back; once the daemon accepts, its
     result (incl. stale_aborted) is authoritative -- resending
-    directly could duplicate audio."""
+    directly could duplicate audio. A BUSY daemon replies
+    immediately ({"busy": 1}) so the caller goes direct instead
+    of queueing chunk 0 behind the previous reply (old behaviour:
+    silent wait up to 60s in the accept backlog)."""
     import socket as _socket
     if os.environ.get("WARM_SENDER") == "0" or \
             not WARM_SOCKET.exists():
@@ -451,6 +580,8 @@ def _try_warm_sender(session, turn, text, language, wav_out,
                     return None
                 buf += chunk
         stats = json.loads(buf.split(b"\n")[0])
+        if isinstance(stats, dict) and stats.get("busy"):
+            return None  # daemon busy: direct send, no queueing
         if isinstance(stats, dict) and "chunks" in stats:
             stats["warm_sender"] = 1
             return stats
@@ -463,68 +594,83 @@ def run_warm_sender(idle_seconds=1800):
     """Long-lived sender daemon: holds ONE MQTT connection warm so
     reply chunk 0 never waits on a cold connect (measured critical
     path 3-404ms without it). Unix socket 0600 beside this file;
-    local processes only. One request at a time; reconnects the
-    MQTT connection if it dropped; exits after idle_seconds with
-    no request. Start alongside the listener watcher (CALLME.md);
-    sends fall back to direct parallel-connect when it is absent.
-    """
+    local processes only. One send at a time -- a second request
+    gets an instant busy reply and its caller sends direct, so
+    chunk 0 never queues behind a previous reply/GitHub fallback.
+    Reconnects MQTT if it dropped; exits after idle_seconds with
+    no request. Sends fall back to direct parallel-connect when
+    it is absent."""
     import socket as _socket
     from watcher_contract import agent_timing, ensure_key_cache_perms
     ensure_key_cache_perms()
-    if WARM_SOCKET.exists():
-        WARM_SOCKET.unlink()
+    if _warm_socket_alive():
+        return 0  # another daemon owns the socket; do not steal
+    try:
+        WARM_SOCKET.unlink(missing_ok=True)
+    except OSError:
+        pass
     server = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
     server.bind(str(WARM_SOCKET))
     os.chmod(WARM_SOCKET, 0o600)
-    server.listen(4)
+    server.listen(8)
     server.settimeout(5)
-    mqtt = None
-    last_request = time.time()
+    state = {"mqtt": None, "last_request": time.time()}
+    send_lock = threading.Lock()
     agent_timing("warm_sender_start", None, None)
-    # Pre-connect at startup so even the first reply is warm;
-    # failure here is not fatal (reconnect on first request).
+    # Preload key + pre-connect at startup so even the first reply
+    # is warm; failure here is not fatal (retry on first request).
+    try:
+        import mqtt_crypto
+        mqtt_crypto.load_key_agent()
+    except Exception:  # noqa: BLE001
+        pass
     try:
         from mqtt_relay import MqttRelay, unique_client_id
         started = time.monotonic()
-        mqtt = MqttRelay(client_id=unique_client_id("corry-agent-warm"),
-                         clean_session=True).connect()
+        state["mqtt"] = MqttRelay(
+            client_id=unique_client_id("corry-agent-warm"),
+            clean_session=True).connect()
         agent_timing("mqtt_connect", None, None,
                      connect_ms=round(
                          (time.monotonic() - started) * 1000),
                      warm_sender=1)
     except Exception:  # noqa: BLE001
-        mqtt = None
-    import signal
-    def _stop(signum, frame):
-        raise KeyboardInterrupt
-    signal.signal(signal.SIGTERM, _stop)
-    try:
-        while time.time() - last_request < idle_seconds:
+        state["mqtt"] = None
+
+    def _handle(conn):
+        with conn:
+            conn.settimeout(60)
+            buf = b""
             try:
-                conn, _ = server.accept()
-            except _socket.timeout:
-                continue
-            with conn:
-                conn.settimeout(60)
-                buf = b""
                 while b"\n" not in buf:
                     chunk = conn.recv(65536)
                     if not chunk:
-                        break
+                        return  # probe / empty: no request
                     buf += chunk
-                if not buf:
-                    continue
-                last_request = time.time()
+            except OSError:
+                return
+            if not send_lock.acquire(blocking=False):
+                try:
+                    conn.sendall(b'{"busy": 1}\n')
+                except OSError:
+                    pass
+                return
+            try:
+                state["last_request"] = time.time()
                 try:
                     req = json.loads(buf.split(b"\n")[0])
+                    mqtt = state["mqtt"]
                     if mqtt is None or not mqtt.connected.is_set():
-                        from mqtt_relay import MqttRelay, unique_client_id
+                        from mqtt_relay import (MqttRelay,
+                                                unique_client_id)
                         if mqtt is not None:
                             mqtt.close()
                         started = time.monotonic()
                         mqtt = MqttRelay(
-                            client_id=unique_client_id("corry-agent-warm"),
+                            client_id=unique_client_id(
+                                "corry-agent-warm"),
                             clean_session=True).connect()
+                        state["mqtt"] = mqtt
                         agent_timing(
                             "mqtt_connect", req.get("session"),
                             req.get("turn"),
@@ -541,14 +687,34 @@ def run_warm_sender(idle_seconds=1800):
                         mqtt_conn=mqtt, try_warm=False,
                         interim=req.get("interim", False))
                 except Exception as exc:  # noqa: BLE001
-                    stats = {"chunks": 0, "error": type(exc).__name__}
-                    mqtt = None  # force reconnect next request
-                conn.sendall((json.dumps(stats) + "\n").encode())
+                    stats = {"chunks": 0,
+                             "error": type(exc).__name__}
+                    state["mqtt"] = None  # reconnect next request
+                try:
+                    conn.sendall(
+                        (json.dumps(stats) + "\n").encode())
+                except OSError:
+                    pass
+            finally:
+                send_lock.release()
+
+    import signal
+    def _stop(signum, frame):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _stop)
+    try:
+        while time.time() - state["last_request"] < idle_seconds:
+            try:
+                conn, _ = server.accept()
+            except _socket.timeout:
+                continue
+            threading.Thread(target=_handle, args=(conn,),
+                             daemon=True).start()
     except KeyboardInterrupt:
         pass
     finally:
-        if mqtt is not None:
-            mqtt.close()
+        if state["mqtt"] is not None:
+            state["mqtt"].close()
         server.close()
         try:
             WARM_SOCKET.unlink()
