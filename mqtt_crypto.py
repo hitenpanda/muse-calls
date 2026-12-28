@@ -38,7 +38,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from envutil import env_bool, env_str
 
 KEY_REPO_PATH = "relay/mqtt-key.txt"
 _CACHE = Path(__file__).resolve().parent / ".mqtt-key-cache"
@@ -149,10 +148,10 @@ def load_key_agent(force=False):
                 return key
     except OSError:
         pass
-    helper = Path(env_str(
+    helper = Path(os.environ.get(
         "GITHUB_CALLS_HELPER",
-        str(Path.home() / "workspace/custom-connectors/"
-            "custom.github-actions-calls/bin/github_calls.py")))
+        Path.home() / "workspace/custom-connectors/"
+        "custom.github-actions-calls/bin/github_calls.py"))
     if helper.exists():
         try:
             out = subprocess.run(
@@ -182,7 +181,7 @@ class KeyRequiredError(RuntimeError):
 
 
 def require_key():
-    return env_bool("MQTT_REQUIRE_KEY", False)
+    return os.environ.get("MQTT_REQUIRE_KEY", "").strip() == "1"
 
 
 def wrap(payload: dict, key=None) -> dict:
