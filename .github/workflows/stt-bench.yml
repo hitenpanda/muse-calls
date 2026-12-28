@@ -1,0 +1,78 @@
+name: STT benchmark (no call)
+
+# Part 2A sub-1s STT benchmark on a real Actions runner (4 vCPU).
+# NON-CALLING: no SIP, no secrets, no transcripts of any person --
+# synthetic TTS corpus only (stt_bench_corpus/). Results print to the
+# job log / step summary; no artifacts (public repo).
+# Push trigger is path-scoped to the bench files so a bench update
+# re-measures on runner hardware; workflow_dispatch for manual reruns.
+
+on:
+  workflow_dispatch:
+    inputs:
+      engines:
+        description: "Comma-separated engines (blank = all)"
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    paths:
+      - "bench_stt.py"
+      - "stt_bench_corpus/**"
+      - ".github/workflows/stt-bench.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stt-bench
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Runner facts
+        run: |
+          nproc; free -m; python3 --version; uname -a
+          grep -m1 "model name" /proc/cpuinfo || true
+
+      - name: Cache pip + models
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/huggingface
+            .stt-bench/models
+          key: stt-bench-v1-${{ hashFiles('bench_stt.py') }}
+          restore-keys: stt-bench-v1-
+
+      - name: Install pinned STT deps
+        run: |
+          python3 -m pip install -q --upgrade pip
+          python3 -m pip install -q \
+            "faster-whisper==1.2.1" \
+            "sherpa-onnx==2.0.4" \
+            "useful-moonshine-onnx==20251121" \
+            "numpy==1.26.4"
+          python3 -m pip list | grep -iE "whisper|sherpa|moonshine|onnx|ctranslate|numpy"
+
+      - name: Unit tests (no models)
+        run: python3 test_bench_stt.py
+
+      - name: Run benchmark
+        env:
+          ENGINES: ${{ inputs.engines }}
+        run: |
+          set -o pipefail
+          if [ -n "$ENGINES" ]; then
+            python3 bench_stt.py run --engines "$ENGINES" \
+              --out stt_bench_results.json | tee bench-summary.md
+          else
+            python3 bench_stt.py run \
+              --out stt_bench_results.json | tee bench-summary.md
+          fi
+          cat bench-summary.md >> "$GITHUB_STEP_SUMMARY"
