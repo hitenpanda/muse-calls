@@ -38,19 +38,19 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mqtt_crypto  # noqa: E402
+from envutil import env_int, env_str
 from mqtt_relay import (MqttRelay, control_topic, query_control,
                         topic, unique_client_id)  # noqa: E402
 from watcher_contract import ensure_key_cache_perms  # noqa: E402
 
-GITHUB_CALLS = Path(os.environ.get(
+GITHUB_CALLS = Path(env_str(
     "GITHUB_CALLS_HELPER",
-    Path.home() / "workspace/custom-connectors/"
-    "custom.github-actions-calls/bin/github_calls.py"))
+    str(Path.home() / "workspace/custom-connectors/"
+        "custom.github-actions-calls/bin/github_calls.py")))
 # Listener heartbeat refreshes every ~60s (relay.py), so an
 # announcement older than 90s means dead / stalled / chain gap:
 # skip the warm attempt immediately instead of burning ack wait.
-STALE_ANNOUNCE_SECONDS = int(
-    os.environ.get("DIAL_STALE_ANNOUNCE_S", "90"))
+STALE_ANNOUNCE_SECONDS = env_int("DIAL_STALE_ANNOUNCE_S", 90)
 
 
 def gh_get(path):
@@ -289,8 +289,8 @@ def fallback_dispatch(session, greeting_url, max_seconds,
         return False, {"reason": "no_dispatch_credentials"}
     import urllib.error
     import urllib.request
-    workflow = os.environ.get("CALL_WORKFLOW_FILE", "call.yml")
-    ref = os.environ.get("GITHUB_REF_NAME", "main")
+    workflow = env_str("CALL_WORKFLOW_FILE", "call.yml")
+    ref = env_str("GITHUB_REF_NAME", "main")
     body = json.dumps({
         "ref": ref,
         "inputs": {
