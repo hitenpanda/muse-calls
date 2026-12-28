@@ -70,7 +70,7 @@ _HINGLISH_MARKERS = {
     "mein", "mera", "meri", "nahi", "haan", "bhi", "aur", "kya",
     "kaise", "abhi", "phir", "wala", "wali", "dena", "lena",
     "chahiye", "mat", "bol", "sun", "hoon", "theek", "chalo",
-    "rakhta", "rakhti", "baje", "sheet", "karna", "kijiye",
+    "rakhta", "rakhti", "baje", "karna", "kijiye",
 }
 
 
@@ -87,8 +87,9 @@ def guess_language(text):
 class CallLanguagePinner:
     """Pin the call's reply language once clearly detected so TTS
     prosody never flip-flops turn to turn on short ambiguous words
-    like 'ok'/'yes'/'haan'. Requires `switch_turns` consecutive
-    clear turns in the opposite language to switch."""
+    like 'ok'/'yes'. A clear turn (Hinglish marker/Devanagari or
+    >=3 English words) switches immediately to match his last
+    clear turn; short ambiguous turns stay pinned."""
 
     def __init__(self, switch_turns=2):
         self.switch_turns = max(1, switch_turns)
@@ -112,22 +113,14 @@ class CallLanguagePinner:
             clear_lang = "en"
         else:
             return self.pinned or (detected or guess_language(raw))
-        if self.pinned is None:
-            self.pinned = clear_lang
-            return self.pinned
-        if clear_lang == self.pinned:
-            self._streak_lang = None
-            self._streak = 0
-            return self.pinned
-        if clear_lang == self._streak_lang:
-            self._streak += 1
-        else:
-            self._streak_lang = clear_lang
-            self._streak = 1
-        if self._streak >= self.switch_turns:
-            self.pinned = clear_lang
-            self._streak_lang = None
-            self._streak = 0
+        # A CLEAR turn switches immediately (live 2026-12-28: the
+        # old 2-turn streak replied in the previous language on
+        # every Hindi<->English switch). Only short/ambiguous
+        # turns above stay pinned, so no flip-flop on 'ok'/'haan'
+        # alone... 'haan' is a Hindi marker, hence clear hi.
+        self.pinned = clear_lang
+        self._streak_lang = None
+        self._streak = 0
         return self.pinned
 
 
