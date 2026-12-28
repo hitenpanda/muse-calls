@@ -115,9 +115,9 @@ def main():
     found, wav = bus.take_reply(1)
     check("reply path untouched", found and bool(wav))
 
-    # dial_fast request expiry = ack deadline + slack.
+    # dial_fast request expiry = ack deadline (no slack: slack = double-dial window).
     r = dial_fast.build_request("out-x1y2z3", "", 900, 8.0, now=1000.0)
-    check("request expiry window", r["expires_ts"] - r["sent_ts"] == 12.0)
+    check("request expiry window", r["expires_ts"] - r["sent_ts"] == 8.0)
 
     # AckWaiter: encrypted ack accepted, plaintext/fake dropped,
     # outbound-session calling status also proves warm route.
