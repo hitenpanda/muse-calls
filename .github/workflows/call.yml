@@ -348,7 +348,9 @@ jobs:
           path: |
             ~/.cache/huggingface
             ~/.cache/pip
-          key: corry-relay-v1
+            ~/.cache/corry-stt
+          key: corry-relay-v2
+          restore-keys: corry-relay-v1
 
       - name: Ensure libopus
         if: env.SKIP != '1' && contains(env.MODE, 'relay')
@@ -364,8 +366,9 @@ jobs:
           PRIVATE_REPO: hitenpanda/corry-calls
           PRIVATE_TOKEN: ${{ secrets.PRIVATE_TOKEN }}
           ANNOUNCE_SESSION: '1'  # relay.py only announces in listen mode
+          STT_BACKEND: ${{ vars.STT_BACKEND || 'whisper' }}
         run: |
-          pip install -q faster-whisper numpy
+          pip install -q faster-whisper numpy "sherpa-onnx==2.0.4"
           set -o pipefail
           if [ "$MODE" = "call-relay" ]; then SUB=call; else SUB=listen; fi
           python3 relay.py --config config.json "$SUB" \
