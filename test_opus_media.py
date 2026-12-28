@@ -116,12 +116,12 @@ def frames(pcm):
 
 class TestSdp(unittest.TestCase):
     def test_offer_lines(self):
-        sdp = om.build_sdp("corryforhiten", "203.0.113.7", 40000,
+        sdp = om.build_sdp("agent", "203.0.113.7", 40000,
                            include_opus=True)
         self.assertIn("m=audio 40000 RTP/AVP 111 0 8 101", sdp)
         self.assertIn("a=rtpmap:111 opus/48000/2", sdp)
         self.assertIn("a=fmtp:111 minptime=10;useinbandfec=1;"
-                      "maxaveragebitrate=48000", sdp)
+                      "maxaveragebitrate=64000", sdp)
         self.assertIn("a=rtpmap:101 telephone-event/8000", sdp)
 
     def test_offer_without_opus_degrades(self):
