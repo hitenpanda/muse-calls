@@ -67,7 +67,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mqtt_relay import MqttRelay, topic  # noqa: E402
+from mqtt_relay import MqttRelay, topic, unique_client_id  # noqa: E402
 from watcher_contract import (  # noqa: E402
     TurnCollector, agent_timing, ensure_key_cache_perms,
     stale_check)
@@ -271,12 +271,16 @@ def watch(session, turn, timeout, use_github=True,
                 found.payload = payload_out
                 found.set()
 
+    # Unique per watcher PROCESS (stable across its reconnects):
+    # parallel turn watchers must never share a client id or the
+    # broker kicks them in a WS-close loop (out-xb47m7).
+    watcher_client_id = unique_client_id("corry-agent", session)
     while not found.is_set() and time.time() < deadline:
         mqtt = None
         try:
             connect_started = time.time()
             mqtt = MqttRelay(
-                client_id=f"corry-agent-{session}",
+                client_id=watcher_client_id,
                 clean_session=False).connect()
             agent_timing(
                 "mqtt_connect", session, turn,
