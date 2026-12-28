@@ -39,11 +39,11 @@ def check(name, condition, detail=""):
 
 
 class FakeSip:
-    aor = "sip:corry@sip.linphone.org"
+    aor = "sip:agent@sip.linphone.org"
     from_tag = "t"
     local_ip = "127.0.0.1"
     domain = "sip.linphone.org"
-    username = "corry"
+    username = "agent"
     registered_at = None
     registered_expires = None
     cseq = 1
@@ -74,7 +74,7 @@ def mock_transcribe(pcm):
     return f"segment-{_mock_n[0]}", "hi"
 
 
-stt = relay.SegmentStt(mock_transcribe, lambda: (bus, "hiten", ""),
+stt = relay.SegmentStt(mock_transcribe, lambda: (bus, "owner", ""),
                        partial_interval=0.0)
 call = Call(FakeSip(), "127.0.0.1", 9, "PCMU")
 call._started = True
