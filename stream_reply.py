@@ -62,10 +62,11 @@ import threading
 import time
 import wave
 from pathlib import Path
+from envutil import env_str
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-TTS = os.environ.get("TTS_CMD", "/opt/hatch/bin/tts")
+TTS = env_str("TTS_CMD", "/opt/hatch/bin/tts")
 FIRST_CHUNK_S = 0.15
 CHUNK_S = 0.3
 RATE_OUT = 24000  # native TTS rate; runner resamples per codec
