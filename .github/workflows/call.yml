@@ -405,9 +405,12 @@ jobs:
           # this mostly local wheel installs.
           export RELAY_PIP_SENTINEL="$RUNNER_TEMP/pip-done"
           rm -f "$RELAY_PIP_SENTINEL"
-          ( pip install -q faster-whisper numpy "sherpa-onnx==2.0.4"; \
-            echo "pip install exit=$?"; \
-            touch "$RELAY_PIP_SENTINEL" ) &
+          rm -f "$RELAY_PIP_SENTINEL.failed"
+          ( if pip install -q faster-whisper numpy "sherpa-onnx==2.0.4"; then
+              echo "pip install exit=0"; touch "$RELAY_PIP_SENTINEL"
+            else
+              echo "pip install FAILED"; touch "$RELAY_PIP_SENTINEL.failed"
+            fi ) &
           set -o pipefail
           if [ "$MODE" = "call-relay" ]; then SUB=call; else SUB=listen; fi
           python3 relay.py --config config.json "$SUB" \
