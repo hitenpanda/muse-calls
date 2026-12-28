@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Agent-side relay watcher: wake Corry the instant Hiten's transcript lands.
+"""Agent-side relay watcher: wake the agent the instant the owner's transcript lands.
 
 Usage:
   watch_turn.py <session> <turn> [--timeout 600]
-      Subscribes to MQTT topic corry-relay/<session>/up (broker.emqx.io,
+      Subscribes to MQTT topic <namespace>/<session>/up (broker.emqx.io,
       see mqtt_relay.py); exits printing the transcript JSON
       {"turn": n, "text": ..., "language": ...} the moment that turn
       (or a later one, if the watcher fell behind) is pushed. Retained
       messages + GitHub file polling run as fallbacks. Run as a
-      background exec so the completion handoff wakes Corry immediately.
+      background exec so the completion handoff wakes the agent immediately.
       Start it BEFORE the turn happens (right after dispatching the
       call for turn 1, right after sending each reply for the next).
       Prints ENDED if the call ends, TIMEOUT on timeout.
@@ -36,10 +36,10 @@ plaintext payloads are rejected when the key is loaded.
       sending so send duration never delays transcript capture.
       --end-call hangs up after the reply plays (goodbye+task ack,
       screening close). Name is phoneticised for TTS automatically
-      (Hi-ten / हितेन); write "Hiten" in the text as usual.
+      (OWNER_TTS_NAME); write the normal spelling in the text as usual.
 
 Watcher contract (watcher_contract.py, CALLME.md): turn=1
-type="greeting" ("[CALL_CONNECTED] ...") is NOT Hiten speaking --
+type="greeting" ("[CALL_CONNECTED] ...") is NOT the owner speaking --
 never post it as "You said"; greet briefly (1 short sentence) as
 turn 1. If turn 2 already exists the greeting is superseded and
 skipped. Partials surface early (warm/pre-draft only, never send
@@ -52,10 +52,11 @@ AGENT_TIMING stderr lines carry stage timestamps only.
 
   watch_turn.py --hold <session> <turn>
       Long-work signal ONLY: extends the runner reply deadline
-      (300s cap, once). It does NOT start an announcement or music
-      early: runner plays one filler at ~5s after speech end if no
-      reply yet, then hold music at 8s with NO announcement;
-      reply/caller speech cuts music instantly.
+      (300s cap, once). It does NOT start music: music starts
+      ONLY after the agent's one live interim calm-wait line
+      (--interim) finishes; no line = no music however slow the
+      turn (out-k1cylc random-music fix). Reply/caller speech
+      cuts music instantly.
 """
 import argparse
 import base64
@@ -234,7 +235,7 @@ def auto_greet(session, payload, mqtt_holder=None):
     latency, greeting heard 6-7s after pickup; plus 2123ms cold
     MQTT connect because the warm sender was not running).
     The line is the runner-rotated unique suggestion; audio is
-    generated live by TTS in Corry's voice at pickup -- nothing
+    generated live by TTS in the agent's voice at pickup -- nothing
     pre-recorded. Sent by a DETACHED subprocess so it survives
     this watcher exiting (greeting surfaces after 0.4s grace and
     the watcher closes its MQTT socket); the subprocess uses the
@@ -303,20 +304,17 @@ def watch(session, turn, timeout, use_github=True,
             if data.get("status") in ("ended", "busy", "declined",
                                       "failed", "no-answer") \
                     and not found.is_set():
-                if retained:
-                    # Retained "ended" + retained transcript race on
-                    # subscribe: give the transcript 2s to win.
-                    def _ended_later(status=data.get("status")):
-                        if not found.wait(timeout=2):
-                            found.payload = {"ended": True,
-                                             "status": status}
-                            found.set()
-                    threading.Thread(target=_ended_later,
-                                     daemon=True).start()
-                else:
-                    found.payload = {"ended": True,
-                                     "status": data.get("status")}
-                    found.set()
+                # Any "ended" can race a transcript publishing
+                # seconds later (slow STT join after BYE): give
+                # the transcript a grace window to win, retained
+                # or live (audit 2026-12-28).
+                def _ended_later(status=data.get("status")):
+                    if not found.wait(timeout=5):
+                        found.payload = {"ended": True,
+                                         "status": status}
+                        found.set()
+                threading.Thread(target=_ended_later,
+                                 daemon=True).start()
             return
         # Accept the requested turn or a later one (watcher fell
         # behind / backlog): greeting supersede, partial annotation
@@ -342,7 +340,7 @@ def watch(session, turn, timeout, use_github=True,
     # Unique per watcher PROCESS (stable across its reconnects):
     # parallel turn watchers must never share a client id or the
     # broker kicks them in a WS-close loop (out-xb47m7).
-    watcher_client_id = unique_client_id("corry-agent", session)
+    watcher_client_id = unique_client_id("muse-agent", session)
     while not found.is_set() and time.time() < deadline:
         mqtt = None
         try:
@@ -405,8 +403,8 @@ def main():
     parser.add_argument("--language", default="en")
     parser.add_argument("--hold", action="store_true",
                         help="long-work signal: extend reply deadline "
-                             "(300s cap) only; live calm-wait line "
-                             "once, then music at 10.5s (runner)")
+                             "(300s cap) only; music starts only "
+                             "after the live interim calm-wait line")
     parser.add_argument("--no-auto-greet", action="store_true",
                         help="do not auto-send live greeting on "
                              "pickup (agent greets manually)")
@@ -424,11 +422,10 @@ def main():
                              "(goodbye+task ack / screening close)")
     args = parser.parse_args()
     if args.hold:
-        # Encrypted hold signal on down topic. New contract: this
-        # ONLY extends the reply deadline (300s cap, once); it does
-        # not start an announcement/music early. Runner: one filler
-        # at ~5s after speech end if no reply yet, hold music at 8s
-        # with no announcement, reply/speech cuts music instantly.
+        # Encrypted hold signal on down topic. Contract: this
+        # ONLY extends the reply deadline (300s cap, once); it
+        # never starts music. Music only after the interim
+        # calm-wait line; reply/speech cuts it instantly.
         ensure_key_cache_perms()
         if not args.allow_stale:
             blocked, reason, newer = stale_check(
