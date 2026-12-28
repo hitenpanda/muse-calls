@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Relay call: runner handles SIP + STT only. Each utterance transcript is
 pushed instantly over MQTT (broker.emqx.io, see mqtt_relay.py) and
-committed to the private repo in parallel as fallback; Corry (the Muse
-agent) reads it, thinks, and sends the reply back over MQTT *and*
+committed to the private repo in parallel as fallback; the Muse agent reads it, thinks, and sends the reply back over MQTT *and*
 GitHub in parallel (streaming chunks first, full WAV as fallback);
 the runner plays whichever arrives first and ignores duplicates.
 
@@ -11,10 +10,10 @@ MQTT payloads are end-to-end encrypted + HMAC-authenticated
 turn numbers and lengths only — never transcript/reply text, caller
 URIs or session ids (public runner logs are public, audit A2).
 
-Inbound routing: Hiten (allowlisted SIP URI, see screening.py) gets the normal
+Inbound routing: the owner (allowlisted SIP URI, see screening.py) gets the normal
 relay; anyone else gets call screening (screening.py state machine
 run by the agent, mode/caller in the transcript payload).
-Goodbye: Hiten saying bye ends the call from Corry's side with a
+Goodbye: the owner saying bye ends the call from the agent's side with a
 unique sign-off + BYE (goodbye.py).
 
 Reliability rules (learned live 2026-12-27, run 52145484910):
@@ -24,7 +23,7 @@ Reliability rules (learned live 2026-12-27, run 52145484910):
 - Reply wait caps at 30s and aborts instantly on BYE; utterances are
   never processed after the call ended.
 - Speech queued while waiting for a reply is combined into ONE next
-  turn, so Corry answers everything at once instead of a serial backlog.
+  turn, so the agent answers everything at once instead of a serial backlog.
 - Every stage logs timestamps (TIMING ...) so latency is measurable.
 """
 import argparse
@@ -33,6 +32,7 @@ import glob
 import json
 import os
 import random
+import re
 import signal
 import sys
 import threading
@@ -43,31 +43,40 @@ import uuid
 
 import mqtt_crypto
 import stt_backend
-from converse import (AEC_AVAILABLE, AEC_ENGINE, OPUS_AVAILABLE,
+from converse import (OPUS_AVAILABLE, aec_status,
                       Call, build_sdp, choose_codec,
                       guess_language, parse_sdp_audio, wav_to_pcm)
 from sip_client import (ConnectionClosed, SipClient, _caller_hash,
                         load_config, log_sip, parse_session_expires,
                         record_route_set, uri_of)
 
-# Private-file routing (24/7 public runner, 2026-12-27): when
-# PRIVATE_REPO + PRIVATE_TOKEN are set (public muse-calls workflow),
+# Private-file routing: when PRIVATE_REPO + PRIVATE_TOKEN are set
+# (public workflow: vars.PRIVATE_REPO + secrets.PRIVATE_TOKEN),
 # ALL relay file commits/fetches (transcripts, status, replies,
-# current-session) go to the PRIVATE repo with that token. Nothing
-# private is ever committed to the public repo. Without them, fall
-# back to the current repo + GITHUB_TOKEN (private corry-calls runs).
+# current-session) go to that PRIVATE repo. Nothing private is
+# ever committed to the public repo: if the workflow declares
+# GITHUB_FALLBACK_PRIVATE_ONLY=1 and the private pair is missing,
+# the GitHub fallback is DISABLED (MQTT only) rather than writing
+# transcripts publicly. A private-repo workflow (no such flag)
+# falls back to its own repo + GITHUB_TOKEN.
 PRIVATE_REPO = os.environ.get("PRIVATE_REPO", "")
 PRIVATE_TOKEN = os.environ.get("PRIVATE_TOKEN", "")
 if PRIVATE_REPO and PRIVATE_TOKEN:
     REPO = PRIVATE_REPO
     TOKEN = PRIVATE_TOKEN
+elif os.environ.get("GITHUB_FALLBACK_PRIVATE_ONLY") == "1":
+    REPO = ""
+    TOKEN = ""
+    print("WARNING: PRIVATE_REPO/PRIVATE_TOKEN unset; GitHub "
+          "fallback disabled (MQTT only), nothing written to "
+          "the public repo", file=sys.stderr, flush=True)
 else:
-    REPO = os.environ.get("GITHUB_REPOSITORY", "hitenpanda/corry-calls")
+    REPO = os.environ.get("GITHUB_REPOSITORY", "")
     TOKEN = os.environ.get("GITHUB_TOKEN", "")
 API = f"https://api.github.com/repos/{REPO}/contents"
 REPLY_WAIT_SECONDS = 30
 
-# --- Live-call tuning (Hiten, call out-vqpuql 2026-12-28) ----------
+# --- Live-call tuning (call out-vqpuql 2026-12-28) ----------
 # He reported: greeting slow + repeating, fillers activating too
 # much after he finishes, mid-sentence interruption, reply speed
 # inconsistent, clarity drops, transcription errors. Constants here
@@ -82,22 +91,18 @@ HOLD_AFTER_S = 10.5     # legacy threshold, NO LONGER auto-starts
                         # live interim calm-wait line finishes
                         # (see serve()); --hold alone only extends
                         # the reply deadline.
-RESUME_GRACE_S = 0.20    # after endpoint, wait this long for him to
-                        # resume before publishing when completeness
-                        # is UNKNOWN (no partial/tentative text yet).
-                        # SILENCE_END 0.50 + 0.20 = 0.70s pause
-                        # tolerance (was 0.60+0.40=1.0s; cut for
-                        # Hiten's <=3s speech_end->first-audio
-                        # target -- endpoint+grace measured
-                        # 1.02-1.07s live out-gkd8tm/out-k1cylc);
-                        # incomplete partials still stretch to
-                        # 2.2s, resumed speech recombines or
-                        # stale-aborts the reply.
-RESUME_GRACE_COMPLETE_S = 0.10  # partial already sounds complete:
-                        # publish fast (total tolerance 0.60s; if
-                        # he adds more, stale-guard aborts the reply)
-RESUME_GRACE_INCOMPLETE_S = 2.2  # partial ends mid-thought:
-                        # stretch so a thinking pause is not cut
+RESUME_GRACE_S = 0.45    # after endpoint, wait this long for the
+                        # speaker to resume before publishing when
+                        # completeness is UNKNOWN. SILENCE_END 0.65
+                        # + 0.45 = 1.10s pause tolerance. (Was
+                        # 0.50+0.20=0.70: fragmented turns on
+                        # thinking pauses, out-soe4s6.)
+RESUME_GRACE_COMPLETE_S = 0.35  # partial already sounds complete:
+                        # 0.65+0.35 = 1.00s tolerance (was 0.60s).
+RESUME_GRACE_INCOMPLETE_S = 1.6  # partial ends mid-thought:
+                        # 0.65+1.6 = 2.25s tolerance (was 2.7s;
+                        # the 2.2 grace rarely bound, it just added
+                        # tail latency when it did).
 STT_RESCUE_CONF = -1.60  # base avg_logprob below this -> small
                         # rescue. Was -0.95: live out-gkd8tm /
                         # out-k1cylc (2026-12-28) 7 of 8 rescues
@@ -123,75 +128,124 @@ def stt_needs_rescue(text, conf):
     return conf is not None and conf < STT_RESCUE_CONF
 
 
-# Roman-Hinglish sentence prompt (2026-12-28 A/B, synthetic corpus +
-# held-out TTS set, base/en/beam2): the old keyword-list prompt
-# ("Hiten, Corry, Google Sheet, ...") made base translate Hinglish
-# into English or garble it (live: "Al-Azaria", "Awar hi hai",
-# "Echolary"); a natural preceding-transcript prompt in Roman
-# Hinglish keeps the decoder in Hinglish mode. Mean WER corpus
-# 0.63 -> 0.20, held-out 0.80 -> 0.39, G.711 0.73 -> 0.28, decode
-# time unchanged-to-faster. SPEED.md's "initial_prompt hurt" was
-# the keyword style. Env STT_PROMPT overrides; empty = default.
-STT_PROMPT_DEFAULT = (
-    "Hiten Corry se Hinglish mein baat kar raha hai. Haan bolo, "
-    "samajh gaya, theek hai. Corry, sheet check karo, duplicates "
-    "batao, mera limit kitna use hua hai, kal subah call karna "
-    "hai, kaam ho gaya, Google Sheet aur Google Form bhi dekh "
-    "lena. Awaaz saaf aa rahi hai, reply jaldi karo.")
+# Owner/agent display names: config, never hardcoded. A fork sets
+# OWNER_NAME / AGENT_NAME (Actions vars, see SETUP.md); generic
+# defaults keep greetings/STT prompt sensible with neither set.
+OWNER_NAME = os.environ.get("OWNER_NAME", "").strip()
+AGENT_NAME = os.environ.get("AGENT_NAME", "").strip() or "Muse"
+
+
+def _stt_prompt_default(owner=OWNER_NAME, agent=AGENT_NAME):
+    # Roman-Hinglish sentence prompt: keyword-list prompts made
+    # base translate Hinglish into English or garble it live; a
+    # natural preceding-transcript prompt keeps the decoder in
+    # Hinglish mode. Env STT_PROMPT overrides; empty = default.
+    # NOTE: no "awaaz saaf..."-style sentence here -- that exact
+    # phrase self-echoed on echo/quiet segments (out-soe4s6).
+    who = (f"{owner} {agent} se Hinglish mein baat kar raha hai. "
+           if owner else "Hinglish mein baat ho rahi hai. ")
+    return (who
+            + "Haan bolo, samajh gaya, theek hai. "
+            + (f"{agent}, " if agent else "")
+            + "sheet check karo, duplicates batao, mera limit "
+              "kitna use hua hai, kal subah call karna hai, "
+              "Google Sheet aur Google Form bhi dekh lena. "
+              "Haan, sun rahi hoon, batao kya hua.")
+
+
+STT_PROMPT_DEFAULT = _stt_prompt_default()
+
+
+def _norm_words(text):
+    return " ".join(
+        "".join(ch for ch in w.lower() if ch.isalnum())
+        for w in (text or "").split()).strip()
+
+
+# Legacy prompt-echo phrase (removed from the prompt above; kept
+# only as a drop-list entry so echo/quiet decodes of it die here).
+_PROMPT_ECHO_PHRASES = ("awaaz saaf aa rahi hai",)
+
+
+def is_prompt_echo(text, conf, prompt=None):
+    """True when a decode is the STT prompt echoing itself on
+    echo/quiet audio: near-verbatim prompt substring (or the legacy
+    echo phrase) at low confidence. Confident speech (conf >= -0.9)
+    is always kept -- the owner may genuinely say these words."""
+    if conf is not None and conf >= -0.9:
+        return False
+    norm = _norm_words(text)
+    if len(norm.split()) < 4:  # short genuine commands survive
+        return False
+    if any(phrase in norm for phrase in _PROMPT_ECHO_PHRASES):
+        return True
+    return norm in _norm_words(
+        STT_PROMPT_DEFAULT if prompt is None else prompt)
+
+
 # Fast tier beam: 2 beat 1 on WER (corpus 0.23 -> 0.20, held-out
 # 0.44 -> 0.39, segment-mode medium 0.53 -> 0.38) at ~+0.1s VM
 # whole-decode; beam 3 was mixed (segment mode worse) and costs
 # more of the <=1.3s final-publish budget. Rescue stays beam 3.
 STT_FAST_BEAM_DEFAULT = 2
 # Near-silence gate (pre-normalize RMS): sentence prompts can echo
-# on pure silence ("Awaaz saaf aa rahi hai." in bench); real speech
+# on pure silence (bench); real speech
 # segments are well above this floor. Skipping also saves a decode.
 STT_SILENCE_RMS = 0.0035
-# HARD RULE (Hiten 2026-12-28 14:04 IST): NOTHING pre-recorded on
-# his calls except hold music on long wait. Greeting is spoken
-# LIVE by Corry (live TTS turn), unique every call; no filler
-# clips whatsoever. The runner only SUGGESTS a fresh greeting line
-# (rotated, persisted) so the agent can speak it instantly without
-# thinking time; the audio is generated live every call.
-GREETING_SUGGESTIONS = [
-    # Warm + natural, one short breath, always names Corry (he
-    # must know who called) and Hiten. Rewritten 2026-12-28 after
-    # out-k1cylc ("greetings not good"): old list had slang/demanding
-    # lines ("Yo Hiten", "Kya scene hai?", "call utha li. Ab bolo",
-    # "bolo bolo") and English fragments inside Hindi-TTS lines,
-    # which synthesise mangled. Hindi lines are pure Hinglish for
-    # Hindi TTS; English lines pure English. No repeated "bolo".
-    "Haan Hiten, main Corry. Kaise ho?",
-    "Hi Hiten, it's Corry. How are you?",
-    "Hiten, Corry bol rahi hoon. Batao, kya baat hai?",
-    "Namaste Hiten, main Corry. Sun rahi hoon, batao.",
-    "Hello Hiten, Corry here. Tell me, what's up?",
-    "Are Hiten, main Corry. Kya hua, batao na?",
-    "Hiten, haan, Corry yahin hai. Kaise ho tum?",
-    "Hey Hiten, it's me, Corry. How's it going?",
-    "Sun rahi hoon Hiten, main Corry. Batao.",
-    "Hiten, main Corry aa gayi. Kya kaam hai, batao?",
-    "Kaise ho Hiten? Main Corry, sun rahi hoon.",
-    "Hiten, hi! Corry here, I'm listening.",
-    "Haan ji Hiten, Corry bol rahi hai. Batao.",
-    "Hiten, Corry haazir hai. Kya baat hai?",
-    "Good to hear you, Hiten. It's Corry, go ahead.",
-    "Main Corry hoon Hiten. Batao, kya chahiye?",
-    "Hiten, sab theek? Main Corry, batao na.",
-    "Hi Hiten, Corry speaking. What do you need?",
-    "Are wah Hiten, main Corry. Kaise ho?",
-    "Hiten, main Corry. Tum batao, main sunti hoon.",
-    "Hello Hiten, it's Corry. I'm all ears.",
-    "Haan Hiten, Corry yahin hoon. Kya hua?",
-    "Namaste Hiten, Corry bol rahi hoon. Kaise ho?",
-    "Hey Hiten, Corry here. How can I help?",
+# HARD RULE: NOTHING pre-recorded on the owner's calls except hold
+# music on long wait. Greeting is spoken LIVE (live TTS turn),
+# unique every call; no filler clips whatsoever. The runner only
+# SUGGESTS a fresh greeting line (rotated, persisted) so the agent
+# can speak it instantly without thinking time; audio is generated
+# live every call. Names come from OWNER_NAME / AGENT_NAME env
+# (Actions vars); generic defaults work with neither set -- the
+# owner name is simply omitted, never hardcoded.
+_GREETING_TEMPLATES = [
+    "Haan {owner}, main {agent}. Kaise ho?",
+    "Hi {owner}, it's {agent}. How are you?",
+    "{owner}, {agent} bol rahi hoon. Batao, kya baat hai?",
+    "Namaste {owner}, main {agent}. Sun rahi hoon, batao.",
+    "Hello {owner}, {agent} here. Tell me, what's up?",
+    "Are {owner}, main {agent}. Kya hua, batao na?",
+    "{owner}, haan, {agent} yahin hai. Kaise ho tum?",
+    "Hey {owner}, it's me, {agent}. How's it going?",
+    "Sun rahi hoon {owner}, main {agent}. Batao.",
+    "{owner}, main {agent} aa gayi. Kya kaam hai, batao?",
+    "Kaise ho {owner}? Main {agent}, sun rahi hoon.",
+    "{owner}, hi! {agent} here, I'm listening.",
+    "Haan ji {owner}, {agent} bol rahi hai. Batao.",
+    "{owner}, {agent} haazir hai. Kya baat hai?",
+    "Good to hear you, {owner}. It's {agent}, go ahead.",
+    "Main {agent} hoon {owner}. Batao, kya chahiye?",
+    "{owner}, sab theek? Main {agent}, batao na.",
+    "Hi {owner}, {agent} speaking. What do you need?",
+    "Are wah {owner}, main {agent}. Kaise ho?",
+    "{owner}, main {agent}. Tum batao, main sunti hoon.",
+    "Hello {owner}, it's {agent}. I'm all ears.",
+    "Haan {owner}, {agent} yahin hoon. Kya hua?",
+    "Namaste {owner}, {agent} bol rahi hoon. Kaise ho?",
+    "Hey {owner}, {agent} here. How can I help?",
 ]
 
+
+def render_greeting(template, owner=OWNER_NAME, agent=AGENT_NAME):
+    """Fill {owner}/{agent}; empty owner drops cleanly (no stray
+    commas/spaces) so generic defaults still sound natural."""
+    text = template.format(owner=owner, agent=agent)
+    text = re.sub(r"\s+([,.!?])", r"\1", text)
+    text = re.sub(r",([.!?])", r"\1", text)
+    text = re.sub(r"^[,\s]+", "", text)
+    text = re.sub(r"\s{2,}", " ", text).strip()
+    return text[:1].upper() + text[1:] if text else text
+
+
+GREETING_SUGGESTIONS = [render_greeting(t)
+                        for t in _GREETING_TEMPLATES]
+
 # Language per suggestion (parallel list): Hinglish lines are
-# spoken with Hindi TTS, English lines with English TTS.
-# Suggestions keep the normal spelling "Hiten" (agent/chat text);
-# the streaming sender phoneticises for TTS ("Hi-ten" EN /
-# "हितेन" HI = hi-ten, goodbye.phoneticize_for_tts). Do NOT
+# spoken with Hindi TTS, English lines with English TTS. Names
+# keep normal spelling here; the streaming sender phoneticises
+# for TTS when it knows the pronunciation (goodbye.py). Do NOT
 # pre-phoneticise these strings.
 GREETING_LANGS = ["hi","en","hi","hi","en","hi","hi","en","hi","hi",
                   "hi","en","hi","hi","en","hi","hi","en","hi","hi",
@@ -209,7 +263,7 @@ _INCOMPLETE_ENDINGS = {
 def sentence_looks_incomplete(text):
     """True when a partial transcript ends mid-thought (trailing
     conjunction/preposition/ellipsis). Used to extend the resume
-    grace so Corry never answers half a sentence; a complete-
+    grace so the agent never answers half a sentence; a complete-
     sounding ending publishes immediately (fast reply)."""
     words = [w.strip(".,!?;:").lower() for w in (text or "").split()]
     words = [w for w in words if w]
@@ -226,7 +280,7 @@ def synth_hold_music(variant=1, sample_rate=48000, seconds=12.0):
     out-ppde76: hold-music-*.wav were never pushed to either repo,
     preload+load both FileNotFoundError, so NO music played.
     A soft chord pad (3 rotations) can never be missing. Music is
-    the one pre-recorded/generated thing Hiten allows on long
+    the one pre-recorded/generated thing allowed on long
     wait; this is generated in code, no voice, no filler."""
     import math
     chords = [(220.0, 261.63, 329.63), (196.0, 246.94, 293.66),
@@ -324,6 +378,8 @@ def gh(method, path, body=None):
 
     Never raises (audit A5): a URLError mid-call must not kill
     serve(). Returns (0, {}) when every attempt fails."""
+    if not REPO or not TOKEN:
+        return 0, {}
     data = None
     if body is not None:
         data = json.dumps(body).encode()
@@ -435,7 +491,7 @@ def persist_rotation_state():
 
 
 class RelayBus:
-    """MQTT push channel to Corry, self-healing; GitHub is fallback.
+    """MQTT push channel to the agent, self-healing; GitHub is fallback.
 
     A monitor thread keeps the connection up: on drop it reconnects
     and resubscribes. Persistent session (clean_session=False, stable
@@ -447,7 +503,7 @@ class RelayBus:
 
     def __init__(self, session, key=None):
         self.session = session
-        self._mqtt_client_id = f"corry-runner-{session}-{uuid.uuid4().hex[:8]}"
+        self._mqtt_client_id = f"muse-runner-{session}-{uuid.uuid4().hex[:8]}"
         self.key = key
         self.mqtt = None
         self.replies = {}            # turn -> wav bytes or None (ping)
@@ -496,7 +552,7 @@ class RelayBus:
             mqtt = None
             try:
                 mqtt = MqttRelay(
-                    client_id=getattr(self, "_mqtt_client_id", None) or unique_client_id("corry-runner", self.session),
+                    client_id=getattr(self, "_mqtt_client_id", None) or unique_client_id("muse-runner", self.session),
                     clean_session=False).connect()
                 if self._stop.is_set():
                     # close() raced the connect: never subscribe
@@ -721,7 +777,7 @@ class RelayBus:
 
     def publish_partial(self, payload):
         """Early partial transcript while he is still speaking, so
-        Corry can start thinking. Single copy (no second-copy churn
+        the agent can start thinking. Single copy (no second-copy churn
         for the watcher), encrypted like everything else."""
         self._publish("up", payload, second_copy=False)
 
@@ -862,7 +918,7 @@ def wav_to_pcm8k(data: bytes) -> bytes:
 
 
 def dial_out(client, cfg, session):
-    """INVITE Hiten; return (connected Call or None, SIP status or
+    """INVITE the owner; return (connected Call or None, SIP status or
     None on timeout). 486 Busy (he is already in a call) must be
     distinguishable from 603 Decline / no-answer so the caller can
     retry busy instead of reporting a generic failure."""
@@ -945,8 +1001,8 @@ def dial_out(client, cfg, session):
             log_timing("codec", codec=choice[0], pt=choice[1],
                        rate=call.sample_rate,
                        opus_available=int(OPUS_AVAILABLE),
-                       aec_available=int(AEC_AVAILABLE),
-                       aec_engine=AEC_ENGINE or "none")
+                       aec_available=int(aec_status()[0]),
+                       aec_engine=aec_status()[1] or "none")
             seconds, refresher = parse_session_expires(
                 msg.header("session-expires"))
             call.set_dialog(target, to_tag, sdp,
@@ -988,7 +1044,7 @@ def collect_combined(call, first, deadline, grace_seconds=6.0,
     2026-12-28 (mid-sentence interruption + reply pause): after
     the endpoint fires there is a resume grace during which
     resumed speech (VAD or a queued utterance) extends the turn
-    instead of becoming a second turn Corry talks over. Adaptive
+    instead of becoming a second turn the agent talks over. Adaptive
     (polled every loop, partials land during the grace): partial
     ends mid-thought ("...and", "...but") -> stretch to
     incomplete_grace_s so a thinking pause is not cut; partial
@@ -1086,7 +1142,7 @@ def with_lead_in(pcm, sample_rate, lead_s=LEAD_IN_S):
 def serve(call, bus, session, deadline, transcribe, play_pcm,
           play_filler, put_file_fn=put_file, get_file_fn=get_file,
           reply_wait=REPLY_WAIT_SECONDS, transcribe_items=None,
-          flush_playback=None, queue_pcm=None, mode="hiten",
+          flush_playback=None, queue_pcm=None, mode="owner",
           caller_uri="", greeting_variant=0, sample_rate=8000,
           play_wav_file=None, play_hold=None,
           hold_after=HOLD_AFTER_S, request_greeting=False,
@@ -1107,13 +1163,13 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
     play_wav_file(path) -> play a pre-rendered WAV (screening only).
     request_greeting: emit a live greeting turn (turn=1, type=greeting)
         on connect without blocking listening (replaces pre-recorded
-        greetings so Corry greets in her own live voice/mind).
-    live_signoff: on goodbye, wait for Corry's live closing reply
+        greetings so the agent greets in its own live voice/mind).
+    live_signoff: on goodbye, wait for the agent's live closing reply
         (capped at 10s for plain goodbye) instead of playing any
         pre-recorded signoff-*.wav.
     hold_after: legacy, ignored -- music never auto-starts on a
         timer (out-k1cylc); only after the interim calm-wait line.
-    mode: "hiten" (normal relay + goodbye hang-up) or "screening"
+    mode: "owner" (normal relay + goodbye hang-up) or "screening"
         (stranger; agent runs screening.py, end_call flag closes).
     Returns number of turns answered-or-attempted.
     """
@@ -1174,7 +1230,7 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
         return signoff
 
     def try_play_greeting():
-        """Non-blocking poll for Corry's live turn=1 greeting."""
+        """Non-blocking poll for the agent's live turn=1 greeting."""
         nonlocal greeting_active, greeting_next_poll
         if not greeting_active:
             return
@@ -1262,7 +1318,7 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
             return True
         return False
 
-    if request_greeting and mode == "hiten" and not call.ended.is_set():
+    if request_greeting and mode == "owner" and not call.ended.is_set():
         # Emit greeting as turn=1 so both watch_listener.py and
         # watch_turn.py <session> 1 wake immediately with zero
         # watcher changes. Never block listening if he speaks first.
@@ -1276,8 +1332,10 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
         _chunk_expect(turn)
         g_payload = {
             "turn": turn, "type": "greeting",
-            "text": ("[CALL_CONNECTED] Greet Hiten LIVE right now, "
-                     "unique line, nothing pre-recorded. Suggested: "
+            "text": ("[CALL_CONNECTED] Greet "
+                     + (OWNER_NAME or "the owner")
+                     + " LIVE right now, unique line, nothing "
+                     "pre-recorded. Suggested: "
                      + greeting_suggestion),
             "language": greeting_language, "mode": mode,
             "suggested_line": greeting_suggestion,
@@ -1324,7 +1382,7 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                   "not processing", file=sys.stderr)
             break
         # Immediate STT-start filler only when filler_on_stt=True
-        # (screening); Hiten gets at most ONE filler, only on a
+        # (screening); the owner gets at most ONE filler, only on a
         # genuinely long wait (FILLER_AFTER_S=7s, 2026-12-28: at 5s
         # it fired almost every turn and annoyed him). Hold music
         # never auto-starts on a timer (out-k1cylc): only after the
@@ -1354,7 +1412,7 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
         turn += 1
         # A new spoken turn supersedes any interrupted/stale reply.
         pending_reply_turn = None
-        gb = detect_goodbye(text, language) if mode == "hiten" else None
+        gb = detect_goodbye(text, language) if mode == "owner" else None
         payload = {"turn": turn, "text": text, "language": language,
                    "mode": mode, "caller_uri": caller_uri,
                    "greeting_variant": greeting_variant,
@@ -1387,7 +1445,7 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
             call._bye = True
             log_timing("goodbye_end", turn=turn)
             return turn
-        # Wait for Corry's reply: MQTT chunks/WAV first, GitHub
+        # Wait for the agent's reply: MQTT chunks/WAV first, GitHub
         # fallback poll. Cap 30s (10s for plain live goodbye), abort
         # instantly on BYE.
         wait_cap = min(reply_wait, 10.0) if (
@@ -1422,7 +1480,7 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
 
         def start_hold():
             nonlocal hold_stop
-            if hold_started[0] or play_hold is None or mode != "hiten" \
+            if hold_started[0] or play_hold is None or mode != "owner" \
                     or end_after_reply or not music_armed[0]:
                 return  # no calm-wait line yet -> music forbidden
             # Re-check at start time (not just loop top): never
@@ -1482,7 +1540,7 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                 log_timing("wait_preempted_by_speech", turn=turn)
                 break
             # Interim calm-wait line done -> music promptly after
-            # it (Hiten's sequence: one live line, then music).
+            # it (owner's sequence: one live line, then music).
             # This is the ONLY music trigger. If music was cut by
             # a (second) interim line arriving, restart it after
             # the line instead of staying silent (out-ppde76).
@@ -1507,7 +1565,7 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
             if _music_due:
                 music_armed[0] = True
             if not hold_started[0] and play_hold is not None \
-                    and mode == "hiten" and not end_after_reply \
+                    and mode == "owner" and not end_after_reply \
                     and not _reply_started and _music_due \
                     and not (_interim_played
                              and _interim_done is None):
@@ -1627,7 +1685,7 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                 # audio to finish playing before sending BYE.
                 _wait_idle()
             elif pending_reply_turn != turn and not live_signoff \
-                    and mode == "hiten":
+                    and mode == "owner":
                 # Legacy fallback only when live_signoff is disabled.
                 play_signoff(gb.language if gb else language)
             call._bye = True
@@ -1677,15 +1735,21 @@ class SegmentStt:
     end — empty call). VAD emits 2.5s streaming segments while he speaks; each
     transcribes in a 2-worker pool behind his speech; a partial
     transcript is published as soon as segment text exists
-    (every segment, no throttle) so Corry can start thinking; the final turn joins
+    (every segment, no throttle) so the agent can start thinking; the final turn joins
     segment results, so only the last segment's STT is on the
     critical path after speech end."""
 
     def __init__(self, transcribe_fn, bus_getter, max_workers=2,
-                 partial_interval=0.0):
+                 partial_interval=0.0, final_transcribe_fn=None,
+                 sample_rate_fn=None):
         from collections import deque
         from concurrent.futures import ThreadPoolExecutor
         self._transcribe = transcribe_fn
+        # Final = whole-turn re-decode (small beam2) when provided;
+        # segment joins are partials/fallback only. STT_FINAL=
+        # segments reverts to joined-segment finals instantly.
+        self._final_transcribe = final_transcribe_fn
+        self._sample_rate_fn = sample_rate_fn or (lambda: 8000)
         self._bus_getter = bus_getter  # fn() -> (bus, mode, caller)
         self._pool = ThreadPoolExecutor(max_workers=max_workers)
         self._next_seg_id = 0
@@ -1703,7 +1767,8 @@ class SegmentStt:
         self.partials_published = []  # (ts, turn, chars) for tests/logs
         self._latest_partial = ""
         self._latest_partial_ts = 0.0
-        self._tentative = {}  # speech_at -> (future, pcm_len)
+        self._tentative = {}  # speech_at -> (future, pcm_len, ts)
+        self._tentative_final = {}  # speech_at -> (future, pcm_len)
         self._deque = deque
 
     def on_tentative(self, pcm, speech_at, speech_end):
@@ -1714,9 +1779,21 @@ class SegmentStt:
         the full segment decodes normally -- resumed speech is
         never answered from a stale tentative transcript."""
         future = self._pool.submit(self._transcribe, pcm)
+        # Speculative whole-turn final decode overlaps endpoint+
+        # grace; reused only on exact PCM match in join().
+        final_future = (self._pool.submit(self._final_transcribe, pcm)
+                        if self._final_transcribe is not None
+                        and os.environ.get("STT_FINAL", "whole-small")
+                        != "segments" else None)
         with self._lock:
             self._tentative[speech_at] = (future, len(pcm),
                                           time.time())
+            if final_future is not None:
+                self._tentative_final[speech_at] = (final_future,
+                                                    len(pcm))
+                while len(self._tentative_final) > 8:
+                    self._tentative_final.pop(
+                        next(iter(self._tentative_final)))
             # Bound memory: tentative entries for utterances that
             # never emitted (echo/min-speech) expire by count.
             while len(self._tentative) > 8:
@@ -1893,7 +1970,61 @@ class SegmentStt:
         with self._lock:
             self._latest_partial = ""  # consumed; next turn fresh
             self._latest_partial_ts = 0.0
-        return _join_segments(texts), language
+        joined = _join_segments(texts)
+        if (self._final_transcribe is None
+                or os.environ.get("STT_FINAL", "whole-small")
+                == "segments" or not items):
+            return joined, language
+        # Whole-turn final: concat item PCMs, stripping the 0.4s
+        # overlap head from continuation segments (same speech_at).
+        rate = self._sample_rate_fn() or 8000
+        overlap = int(rate * 0.4) * 2
+        parts, prev_speech_at = [], None
+        for pcm, speech_at, _end, _emitted in items:
+            if speech_at == prev_speech_at and len(pcm) > overlap:
+                pcm = pcm[overlap:]
+            parts.append(pcm)
+            prev_speech_at = speech_at
+        turn_pcm = b"".join(parts)
+        started = time.time()
+        try:
+            speculative = None
+            if len(items) == 1:
+                with self._lock:
+                    speculative = self._tentative_final.pop(
+                        items[0][1], None)
+            if speculative is not None and speculative[1] == len(turn_pcm):
+                final_text, final_lang = speculative[0].result(
+                    timeout=30)
+                log_timing("stt_final_speculative_reused",
+                           bytes=len(turn_pcm))
+            else:
+                final_text, final_lang = self._final_transcribe(
+                    turn_pcm)
+        except Exception as exc:  # noqa: BLE001 - fallback, never lose
+            log_timing("stt_final_fallback", reason="error",
+                       error=type(exc).__name__)
+            return joined, language
+        final_text = (final_text or "").strip()
+        joined_words = len(joined.split())
+        final_words = len(final_text.split())
+        # Word-count sanity guard: truncation/loop signature.
+        if (joined_words >= 4 and final_words
+                and not (0.5 * joined_words <= final_words
+                         <= 2.0 * joined_words)):
+            log_timing("stt_final_fallback", reason="word_count",
+                       joined_words=joined_words,
+                       final_words=final_words)
+            return joined, language
+        if not final_text:
+            log_timing("stt_final_fallback", reason="empty",
+                       joined_words=joined_words)
+            return joined, language
+        log_timing("stt_final", model="small", beam=2,
+                   decode_s=round(time.time() - started, 3),
+                   chars=len(final_text), joined_words=joined_words,
+                   final_words=final_words)
+        return final_text, final_lang or language
 
 
 class StatusWriter:
@@ -1989,8 +2120,8 @@ def main():
                stt_backend=stt_backend_name,
                stt_language=stt_language,
                opus_available=int(OPUS_AVAILABLE),
-               aec_available=int(AEC_AVAILABLE),
-               aec_engine=AEC_ENGINE or "none",
+               aec_available=int(aec_status()[0]),
+               aec_engine=aec_status()[1] or "none",
                mode=args.mode, wait_s=args.wait_seconds,
                max_s=args.max_seconds)
 
@@ -2111,22 +2242,30 @@ def main():
     stt_thread = threading.Thread(target=load_stt, daemon=True)
     stt_thread.start()
 
-    # MQTT encryption key from the private repo (audit A1). Fetched
+    # MQTT encryption key: MQTT_KEY_HEX env first, else private
+    # repo fetch (audit A1). Fetched
     # in parallel; buses created after this read it. If it cannot be
     # fetched, payloads degrade to plaintext with a loud warning —
     # the call still works, privacy does not.
     key_holder = {}
 
     def load_key():
-        try:
-            raw = get_file(mqtt_crypto.KEY_REPO_PATH)
-            key = mqtt_crypto.parse_key_hex(
-                raw.decode() if raw else "")
-        except Exception:  # noqa: BLE001
-            key = None
+        # MQTT_KEY_HEX env (Actions secret) first; legacy
+        # private-repo fetch as fallback (migration step 1).
+        key = mqtt_crypto.parse_key_hex(
+            os.environ.get("MQTT_KEY_HEX", ""))
+        source = "env" if key else "none"
+        if not key:
+            try:
+                raw = get_file(mqtt_crypto.KEY_REPO_PATH)
+                key = mqtt_crypto.parse_key_hex(
+                    raw.decode() if raw else "")
+                source = "private_repo" if key else "none"
+            except Exception:  # noqa: BLE001
+                key = None
         key_holder["key"] = key
         mqtt_crypto.set_key(key)
-        log_timing("mqtt_key", loaded=int(bool(key)))
+        log_timing("mqtt_key", loaded=int(bool(key)), source=source)
         if not key:
             print("WARNING: MQTT key unavailable; payloads PLAINTEXT "
                   "on public broker (audit A1 degraded)",
@@ -2201,12 +2340,22 @@ def main():
         conf = min(logprobs) if logprobs else None
         return text, conf
 
-    def _transcribe_whisper(audio):
+    def _transcribe_whisper(audio, allow_rescue=False):
+        # Partials: base beam2 only. Serial small rescue is gone
+        # from the partial path (confidence cannot separate garble
+        # from good Hinglish); accuracy comes from the whole-turn
+        # small final decode below. allow_rescue kept for the
+        # parakeet fallback path only.
         fast = stt_holder.get("fast")
         text = ""
         if fast is not None:
             text, conf = _decode(fast, audio, beam=stt_fast_beam)
-            if not stt_needs_rescue(text, conf):
+            if is_prompt_echo(text, conf, STT_PROMPT):
+                log_timing("stt_prompt_echo_drop", chars=len(text),
+                           conf=round(conf, 2) if conf is not None
+                           else -9)
+                return "", guess_language("")
+            if not allow_rescue or not stt_needs_rescue(text, conf):
                 if conf is not None and conf < -0.95:
                     # Accepted low-ish confidence base (would
                     # have rescued under the old -0.95 gate):
@@ -2228,31 +2377,27 @@ def main():
                     return "", guess_language("")
             log_timing("stt_rescue_small", chars=len(text),
                        conf=round(conf, 2) if conf is not None else -9)
-        # Rescue tier: small model, wider beam (accuracy over the
+        # Rescue tier (parakeet fallback only): small beam2.
+        # (accuracy over the
         # ~0.3s extra; only on low-confidence segments). While
         # small is still loading (cold fallback), fast result --
         # even empty/low-conf -- beats raising and losing speech.
         if "model" not in stt_holder:
             return (text if fast is not None else ""), \
                 guess_language(text if fast is not None else "")
-        text, _conf = _decode(stt_holder["model"], audio, beam=3)
+        text, _conf = _decode(stt_holder["model"], audio, beam=2)
+        if is_prompt_echo(text, _conf, STT_PROMPT):
+            log_timing("stt_prompt_echo_drop", chars=len(text),
+                       conf=round(_conf, 2) if _conf is not None
+                       else -9)
+            return "", guess_language("")
         return text, guess_language(text)
 
     _fallback_transcriber = [None]
 
-    def transcribe(pcm):
-        """Streaming segment decode. Default whisper: fast (base)
-        tier first, small rescue only when base returns empty or
-        very low confidence (avg_logprob < STT_RESCUE_CONF). With
-        STT_BACKEND=parakeet, segments decode on Parakeet and any
-        failure falls back to whisper (TIMING stt_backend=)."""
-        # Wait for STT-ready BEFORE importing numpy: tentative
-        # decode fires ~0.3s after speech, possibly before the
-        # background pip install lands; importing numpy first
-        # raised ModuleNotFoundError instantly and the utterance
-        # was lost even though STT came alive seconds later
-        # (out-slvjib class). Waiting here makes early speech
-        # queue behind the load instead of dying.
+    def _prepare_audio(pcm):
+        """PCM bytes -> 16k float audio, silence-gated/normalized.
+        Returns None for near-silence (prompt-echo guard)."""
         if not stt_ready.is_set():
             stt_ready.wait(timeout=120)
         ensure_pip_packages_visible()
@@ -2265,9 +2410,6 @@ def main():
         rate = call_rate[0]
         if rate != 16000 and len(audio):
             if rate % 16000 == 0:
-                # Anti-aliased decimation (box filter) instead of
-                # linear interp, which aliased 48k speech energy
-                # into the band and hurt transcription.
                 factor = rate // 16000
                 n = len(audio) // factor * factor
                 audio = audio[:n].reshape(-1, factor).mean(axis=1)
@@ -2279,32 +2421,82 @@ def main():
         if len(audio):
             rms = float(np.sqrt(np.mean(audio ** 2))) or 0.0
             if rms < STT_SILENCE_RMS:
-                # Near-silence: sentence prompt can echo itself /
-                # rescue hallucinates; publish empty, save decode.
                 log_timing("stt_silence_skip", rms=round(rms, 5))
-                return "", guess_language("")
-            # Level-normalize quiet speech toward whisper's sweet
-            # spot (cap gain so noise is never blasted).
+                return None
             if 0.001 < rms < 0.08:
                 audio = np.clip(audio * min(0.08 / rms, 4.0),
                                 -1.0, 1.0).astype(np.float32)
+        return audio
+
+    def transcribe(pcm):
+        """Partial/segment decode: base beam2 (advisory partials +
+        fallback). Final accuracy is transcribe_final's job."""
+        audio = _prepare_audio(pcm)
+        if audio is None:
+            return "", guess_language("")
         if stt_backend_name == "parakeet":
             if _fallback_transcriber[0] is None:
                 _fallback_transcriber[0] = \
                     stt_backend.FallbackTranscriber(
                         lambda: stt_holder.get("parakeet"),
-                        _transcribe_whisper, log_timing)
+                        lambda a: _transcribe_whisper(
+                            a, allow_rescue=True),
+                        log_timing)
             return _fallback_transcriber[0].transcribe_audio(
                 audio, guess_language)
         return _transcribe_whisper(audio)
+
+    def transcribe_final(pcm):
+        """Whole-turn final: small beam2 re-decode of the full turn
+        (<=20s whole; longer in 10s windows, 0.5s overlap, dedupe
+        join). Segmented base finals garbled Hinglish (real-voice
+        disagreement 0.73 segmented vs 0.11 small whole). Raises /
+        returns empty when small is not loaded yet -> join() falls
+        back to joined segments. STT_FINAL=segments reverts."""
+        audio = _prepare_audio(pcm)
+        if audio is None:
+            return "", guess_language("")
+        model = stt_holder.get("model")
+        if model is None:
+            log_timing("stt_final_fallback", reason="small_not_loaded")
+            return "", guess_language("")
+        seconds = len(audio) / 16000.0
+        if seconds <= 20.0:
+            text, conf = _decode(model, audio, beam=2)
+            if is_prompt_echo(text, conf, STT_PROMPT):
+                log_timing("stt_prompt_echo_drop", chars=len(text),
+                           conf=round(conf, 2) if conf is not None
+                           else -9)
+                return "", guess_language("")
+            return text, guess_language(text)
+        texts = []
+        step = int(9.5 * 16000)
+        window = int(10 * 16000)
+        for start in range(0, len(audio), step):
+            chunk = audio[start:start + window]
+            if len(chunk) < 1600:  # <0.1s tail
+                break
+            text, conf = _decode(model, chunk, beam=2)
+            if text.strip() and not is_prompt_echo(
+                    text, conf, STT_PROMPT):
+                texts.append(text.strip())
+            if start + window >= len(audio):
+                break
+        joined = _join_segments(texts)
+        return joined, guess_language(joined)
 
     # Incremental segment STT (see SegmentStt): ~7s VAD segments
     # transcribe in parallel while he speaks, partials publish
     # early, final turn joins results.
     segment_stt = SegmentStt(
         transcribe,
-        lambda: (active.get("bus"), active.get("mode", "hiten"),
-                  active.get("caller_uri", "")))
+        lambda: (active.get("bus"), active.get("mode", "owner"),
+                  active.get("caller_uri", "")),
+        # Parakeet keeps segment finals (whole-turn parakeet
+        # dropped audio on long turns in bench; not for 21:00).
+        final_transcribe_fn=(None if stt_backend_name == "parakeet"
+                             else transcribe_final),
+        sample_rate_fn=lambda: call_rate[0])
     on_segment = segment_stt.on_segment
     transcribe_items = segment_stt.join
 
@@ -2357,7 +2549,7 @@ def main():
                   f"{type(exc).__name__}", file=sys.stderr)
         return None
 
-    def run_call(call, session, bus, mode="hiten", caller_uri="",
+    def run_call(call, session, bus, mode="owner", caller_uri="",
                  greeting_variant=0, custom_greeting=None,
                  call_direction="inbound", max_seconds=None):
         """Greeting + turn loop for one connected call."""
@@ -2441,15 +2633,15 @@ def main():
             call.queue_pcm(apply_gain_db(
                 _resample_pcm(pcm, rate, call.sample_rate)))
 
-        # Greeting (HARD RULE, Hiten 2026-12-28 14:04 IST):
+        # Greeting (HARD RULE, 2026-12-28):
         # "mujhe kuch bhi pre-recorded nahi chahiye, sirf music jo
         # long wait pe activate hoga; koi filler pre-recorded nahi."
-        # - hiten normal call: greeting spoken LIVE by Corry.
+        # - owner normal call: greeting spoken LIVE by the agent.
         #   serve() emits turn 1 the instant it starts (no STT-load
         #   wait in front of it any more) with a rotated unique
         #   suggested line; agent streams it live via TTS at once.
-        #   NO greeting WAV, NO filler WAV ever plays for Hiten.
-        # - custom_greeting: briefing/sheet-alert audio Corry
+        #   NO greeting WAV, NO filler WAV ever plays for the owner.
+        # - custom_greeting: briefing/sheet-alert audio the agent
         #   generated for that specific call (not a canned clip).
         # - screening (stranger): existing screening greeting.
         import hashlib as _hashlib
@@ -2483,7 +2675,7 @@ def main():
                                   exclude=last_filler[0])
             play_wav_file(last_filler[0], preempt=False)
 
-        # No pre-recorded fillers for Hiten, ever (hard rule).
+        # No pre-recorded fillers for the owner, ever (hard rule).
         # Long waits: one live calm-wait line, then MUSIC only.
         play_filler = (play_screening_ack if mode == "screening"
                        else None)
@@ -2492,7 +2684,7 @@ def main():
         # stall occurs when music starts. Only music is pre-recorded (no
         # hold voice announcements or check-ins).
         hold_music_cache = {}
-        if mode == "hiten":
+        if mode == "owner":
             def _preload_hold_music():
                 fade_samples = int(call.sample_rate * 0.4)
                 for idx in (1, 2, 3):
@@ -2584,10 +2776,10 @@ def main():
                           sample_rate=call.sample_rate,
                           play_wav_file=play_wav_file,
                           play_hold=play_hold,
-                          request_greeting=(mode == "hiten"
+                          request_greeting=(mode == "owner"
                                             and not custom_greeting),
                           call_direction=call_direction,
-                          live_signoff=(mode == "hiten"),
+                          live_signoff=(mode == "owner"),
                           wait_playback_idle=call.wait_playback_idle,
                           filler_on_stt=(mode == "screening"),
                           partial_text_fn=segment_stt.latest_partial_text,
@@ -2607,7 +2799,7 @@ def main():
 
     def do_outbound(session, greeting_source=None, max_seconds=None,
                     ack_bus=None, ack_req=None):
-        """Dial Hiten and serve the outbound call on `session`.
+        """Dial the owner and serve the outbound call on `session`.
 
         Shared by mode=call (fresh runner, fallback route) and the
         warm listener (dial_request over MQTT, ring-gap fix).
@@ -2671,9 +2863,9 @@ def main():
 
     # Listen mode: serve call after call until the wait window
     # expires. Each call gets its own sub-session, announced like
-    # the window session. Hiten -> normal relay; stranger ->
-    # screening (audit A3: never relay a stranger as if Hiten).
-    from screening import is_hiten
+    # the window session. Owner -> normal relay; stranger ->
+    # screening (audit A3: never relay a stranger as the owner).
+    from screening import is_owner
     window_deadline = time.time() + args.wait_seconds
     call_number = 0
     total_turns = 0
@@ -2700,8 +2892,8 @@ def main():
         set_status(session, "listening", bus)
         log_timing("listening", encrypted=int(bool(key_holder.get("key"))),
                    opus_available=int(OPUS_AVAILABLE),
-                   aec_available=int(AEC_AVAILABLE),
-                   aec_engine=AEC_ENGINE or "none")
+                   aec_available=int(aec_status()[0]),
+                   aec_engine=aec_status()[1] or "none")
         if os.environ.get("ANNOUNCE_SESSION") == "1":
             threading.Thread(
                 target=put_file,
@@ -2778,7 +2970,7 @@ def main():
                               "turns": total_turns}))
             return 0
         caller_uri = uri_of(invite.header("from")) or ""
-        screening_mode = not is_hiten(caller_uri)
+        screening_mode = not is_owner(caller_uri)
         greeting_variant = random.randint(0, 1)
         print(f"INBOUND caller_hash={_caller_hash(caller_uri)} "
               f"screening={int(screening_mode)}",
@@ -2813,8 +3005,8 @@ def main():
         log_timing("codec", codec=choice[0], pt=choice[1],
                    rate=call.sample_rate,
                    opus_available=int(OPUS_AVAILABLE),
-                   aec_available=int(AEC_AVAILABLE),
-                   aec_engine=AEC_ENGINE or "none",
+                   aec_available=int(aec_status()[0]),
+                   aec_engine=aec_status()[1] or "none",
                    screening=int(screening_mode))
         to_tag = uuid.uuid4().hex[:12]
         seconds, refresher = parse_session_expires(
@@ -2839,7 +3031,7 @@ def main():
         call.start_200_retransmit(ok_text)
         turns, duration = run_call(
             call, session, bus,
-            mode="screening" if screening_mode else "hiten",
+            mode="screening" if screening_mode else "owner",
             caller_uri=caller_uri,
             greeting_variant=greeting_variant,
             call_direction="inbound")
