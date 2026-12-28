@@ -7,9 +7,12 @@ play a short unique sign-off, send BYE, status ended. This module is
 pure logic (no SIP/network/TTS) so it is fully simulatable offline;
 see test_goodbye.py and PRONUNCIATION.md for the integration patches.
 
-Also owns the name-pronunciation rule: his name is "hit-in".
-  - English TTS input:  write "Hittin"  (plain "Hiten" synthesises as
-    "hi-then"; verified by faster-whisper round-trip, PRONUNCIATION.md)
+Also owns the name-pronunciation rule: his name is "hi-ten"
+(हितेन, short i + ten — corrected by Hiten himself 2026-12-28;
+NOT "hit-in", NOT "hee-ten"/हीतेन).
+  - English TTS input:  write "Hi-ten"  (plain "Hiten" synthesises
+    inconsistently as "hit-in"/"hi-then"; "Hi-ten" = "hit-in", wrong.
+    "Hi-ten" round-trips as "Hi Ten", PRONUNCIATION.md)
   - Hindi TTS input:    write "हितेन" in Devanagari, --language hi
   - Chat / WhatsApp / logs: always normal spelling "Hiten".
 Use phoneticize_for_tts() on any reply text before synthesis.
@@ -19,22 +22,22 @@ import re
 from dataclasses import dataclass, field
 
 # ------------------------------------------------------------- pronunciation
-TTS_NAME_EN = "Hittin"     # synthesises as "hit-in" (whisper-verified)
+TTS_NAME_EN = "Hi-ten"     # synthesises as "hi-ten" (whisper round-trip)
 TTS_NAME_HI = "हितेन"       # Devanagari, use with --language hi
 
 
 def phoneticize_for_tts(text, language="en"):
-    """Rewrite the name in TTS input so it is spoken "hit-in".
+    """Rewrite the name in TTS input so it is spoken "hi-ten" (हितेन).
 
     language: "hi" (Hindi/Hinglish rendered in Devanagari) -> हितेन;
-    anything else -> Hittin. Chat text must NOT go through this.
+    anything else -> Hi-ten. Chat text must NOT go through this.
     """
     if not text:
         return text
     if language == "hi":
         text = re.sub(r"\bHiten(?:'s|’s)?\b", TTS_NAME_HI, text)
         return text
-    text = re.sub(r"\bHiten's\b", TTS_NAME_EN + "'s", text)
+    text = re.sub(r"\bHiten(?:'s|’s)\b", TTS_NAME_EN + "'s", text)
     text = re.sub(r"\bHiten\b", TTS_NAME_EN, text)
     return text
 
@@ -193,16 +196,16 @@ def detect_goodbye(text, language=None):
 # signoff-{en,hi}-1..6.wav (8k) + signoff48-{en,hi}-1..6.wav (48k).
 SIGNOFFS = {
     "en": [
-        {"tts": "Bye Hittin! Talk soon.", "chat": "Bye Hiten! Talk soon."},
-        {"tts": "Okay Hittin, hanging up. Take care!",
+        {"tts": "Bye Hi-ten! Talk soon.", "chat": "Bye Hiten! Talk soon."},
+        {"tts": "Okay Hi-ten, hanging up. Take care!",
          "chat": "Okay Hiten, hanging up. Take care!"},
-        {"tts": "Got it, bye for now Hittin.",
+        {"tts": "Got it, bye for now Hi-ten.",
          "chat": "Got it, bye for now Hiten."},
-        {"tts": "Alright Hittin, call me anytime. Bye!",
+        {"tts": "Alright Hi-ten, call me anytime. Bye!",
          "chat": "Alright Hiten, call me anytime. Bye!"},
-        {"tts": "Done, ending the call. Bye Hittin!",
+        {"tts": "Done, ending the call. Bye Hi-ten!",
          "chat": "Done, ending the call. Bye Hiten!"},
-        {"tts": "Sure thing. Bye Hittin, see you soon!",
+        {"tts": "Sure thing. Bye Hi-ten, see you soon!",
          "chat": "Sure thing. Bye Hiten, see you soon!"},
     ],
     "hi": [  # Devanagari TTS (--language hi), name हितेन
