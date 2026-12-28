@@ -200,14 +200,17 @@ class Call:
     """
 
     FRAME = 320          # 20ms of 8kHz mono s16 (instance attr on opus)
-    SILENCE_END = 0.60   # s silence ends utterance (2026-12-28:
+    SILENCE_END = 0.50   # s silence ends utterance (2026-12-28:
     # 0.4 split sentences mid-thought -> Corry interrupted him;
-    # 0.75 made every reply pause long. 0.60 + collect_combined's
-    # adaptive resume grace keeps total pause tolerance ~1.0s for
-    # unknown/incomplete endings, ~0.75s only when the partial
-    # already sounds complete, and STT starts 0.15s earlier.
+    # 0.75 made every reply pause long. Was 0.60; cut to 0.50
+    # for Hiten's hard <=3s speech_end->first-audio target
+    # (15:09 IST, out-gkd8tm/out-k1cylc: endpoint+grace alone
+    # was 1.02-1.07s of the budget). collect_combined's adaptive
+    # grace still stretches to 2.2s on incomplete endings and
+    # resumed speech recombines / stale-aborts the reply, so
+    # mid-sentence protection does not rest on this constant.
     # Tentative decode (below) overlaps STT with this wait.)
-    TENTATIVE_SILENCE = 0.30  # s silence -> start STT decode
+    TENTATIVE_SILENCE = 0.20  # s silence -> start STT decode
     # tentatively (on_tentative) before the endpoint confirms; if
     # he resumes, the tentative decode is discarded/replaced, if
     # not, join() reuses it -- decode overlaps the endpoint wait
