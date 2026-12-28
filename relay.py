@@ -42,6 +42,7 @@ import urllib.request
 import uuid
 
 import mqtt_crypto
+from envutil import env_float, env_int, env_str
 import stt_backend
 from converse import (OPUS_AVAILABLE, aec_status,
                       Call, CallLanguagePinner, build_sdp, choose_codec,
@@ -83,9 +84,8 @@ REPLY_WAIT_SECONDS = 30
 # >=8.0s: fade in hold music (or promptly after an agent-sent
 #   --interim calm-wait line finishes), never over an active line,
 #   never on goodbye turns, cut atomically by reply or barge-in.
-FILLER_AFTER_S = float(os.environ.get("CALL_FILLER_AFTER_S", "3.0"))
-HOLD_MUSIC_AFTER_S = float(
-    os.environ.get("CALL_HOLD_MUSIC_AFTER_S", "8.0"))
+FILLER_AFTER_S = env_float("CALL_FILLER_AFTER_S", 3.0)
+HOLD_MUSIC_AFTER_S = env_float("CALL_HOLD_MUSIC_AFTER_S", 8.0)
 HOLD_AFTER_S = HOLD_MUSIC_AFTER_S  # back-compat alias
 RESUME_GRACE_S = 0.45    # after endpoint, wait this long for the
                         # speaker to resume before publishing when
@@ -192,7 +192,7 @@ def resolve_stt_prompt(env_prompt=None, env_mode=None):
                 else env_prompt).strip()
     if explicit:
         return explicit
-    mode = (os.environ.get("STT_PROMPT_MODE", "off") if env_mode is None
+    mode = (env_str("STT_PROMPT_MODE", "off") if env_mode is None
             else env_mode).strip().lower()
     return STT_PROMPT_DEFAULT if mode == "sentence" else ""
 
@@ -202,7 +202,7 @@ def resolve_stt_language(raw_lang=None, allow_slow_hi=None):
     Default 'en' (proven fast Roman Hinglish). 'auto' is allowed for
     benchmarked auto-detection. 'hi' falls back to 'en' unless
     STT_ALLOW_SLOW_HI=1 (live benchmark: forced 'hi' was ~10x slower)."""
-    lang = (os.environ.get("STT_LANGUAGE", "en") if raw_lang is None
+    lang = (env_str("STT_LANGUAGE", "en") if raw_lang is None
             else raw_lang).strip().lower() or "en"
     allow_hi = (os.environ.get("STT_ALLOW_SLOW_HI", "") == "1"
                 if allow_slow_hi is None else bool(allow_slow_hi))
@@ -2004,7 +2004,7 @@ class SegmentStt:
         # grace; reused only on exact PCM match in join().
         final_future = (self._pool.submit(self._final_transcribe, pcm)
                         if self._final_transcribe is not None
-                        and os.environ.get("STT_FINAL", "whole-small")
+                        and env_str("STT_FINAL", "whole-small")
                         != "segments" else None)
         with self._lock:
             self._tentative[speech_at] = (future, len(pcm),
@@ -2193,7 +2193,7 @@ class SegmentStt:
             self._latest_partial_ts = 0.0
         joined = _join_segments(texts)
         if (self._final_transcribe is None
-                or os.environ.get("STT_FINAL", "whole-small")
+                or env_str("STT_FINAL", "whole-small")
                 == "segments" or not items):
             return joined, language
         # Whole-turn final: concat item PCMs, stripping the 0.4s
@@ -2209,9 +2209,8 @@ class SegmentStt:
         turn_pcm = b"".join(parts)
         started = time.time()
         try:
-            final_budget_s = float(
-                os.environ.get("STT_FINAL_BUDGET_S", "1.2"))
-        except ValueError:
+            final_budget_s = env_float("STT_FINAL_BUDGET_S", 1.2)
+        except Exception:
             final_budget_s = 1.2
         try:
             speculative = None
@@ -2345,7 +2344,7 @@ def main():
     # without_timestamps, temperature=0 (tested identical output).
     stt_holder = {}
     stt_ready = threading.Event()  # set when ANY whisper tier usable
-    stt_model_name = os.environ.get("STT_MODEL", "small")
+    stt_model_name = env_str("STT_MODEL", "small")
     stt_language, lang_fb = resolve_stt_language()
     if lang_fb:
         log_timing("stt_language_fallback", requested="hi", used="en")
@@ -2361,7 +2360,7 @@ def main():
                 stderr=subprocess.DEVNULL, text=True, timeout=3).strip()
         except Exception:  # noqa: BLE001 - best-effort log metadata
             runner_commit = "unknown"
-    stt_final_mode = os.environ.get("STT_FINAL", "whole-small")
+    stt_final_mode = env_str("STT_FINAL", "whole-small")
     log_timing("config", stt_model=stt_model_name,
                stt_backend=stt_backend_name,
                stt_language=(stt_language or "auto"),
@@ -2419,7 +2418,7 @@ def main():
             # rescue loads after. Previously small loaded first
             # and transcribe() joined the whole thread, so a cold
             # fallback runner had no STT for the first turns.
-            fast_name = os.environ.get("STT_FAST_MODEL", "base")
+            fast_name = env_str("STT_FAST_MODEL", "base")
             if fast_name != stt_model_name:
                 try:
                     stt_holder["fast"] = WhisperModel(
@@ -2572,8 +2571,8 @@ def main():
     # STT_PROMPT=... or STT_PROMPT_MODE=sentence for A/B benchmarks.
     STT_PROMPT = resolve_stt_prompt()
     try:
-        stt_fast_beam = min(5, max(1, int(os.environ.get(
-            "STT_FAST_BEAM", STT_FAST_BEAM_DEFAULT))))
+        stt_fast_beam = min(5, max(1, env_int(
+            "STT_FAST_BEAM", STT_FAST_BEAM_DEFAULT)))
     except ValueError:
         stt_fast_beam = STT_FAST_BEAM_DEFAULT
     log_timing("stt_prompt", chars=len(STT_PROMPT),
@@ -3168,7 +3167,7 @@ def main():
         bus.runner_commit = runner_commit
         if os.environ.get("CHAIN_ID"):
             try:
-                _nw = float(os.environ.get("CHAIN_NEXT_WAKE") or 0)
+                _nw = env_float("CHAIN_NEXT_WAKE", 0)
             except ValueError:
                 _nw = 0
             bus.chain_info = {
