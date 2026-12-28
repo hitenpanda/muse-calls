@@ -352,7 +352,7 @@ jobs:
       # keys. First run after this change may miss the new keys:
       # pip/models download in the background, ring unaffected.
       - name: Cache pip wheels
-        if: env.SKIP != '1' && contains(env.MODE, 'relay')
+        if: env.SKIP != '1' && (contains(env.MODE, 'relay') || env.MODE == 'stt-test')
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
@@ -406,7 +406,18 @@ jobs:
           export RELAY_PIP_SENTINEL="$RUNNER_TEMP/pip-done"
           rm -f "$RELAY_PIP_SENTINEL"
           rm -f "$RELAY_PIP_SENTINEL.failed"
-          ( if pip install -q faster-whisper numpy "sherpa-onnx==2.0.4"; then
+          # Belt for out-lvrfly/out-slvjib: pip installs into the
+          # user site-packages dir; if it does not exist when
+          # relay.py starts, site.py leaves it off sys.path and
+          # faster_whisper/numpy never import (pip exit=0,
+          # greeting fine, every utterance 0 chars). Create it
+          # and put it on PYTHONPATH before relay starts;
+          # relay.ensure_pip_packages_visible() is the braces.
+          USER_SITE="$(python3 -m site --user-site)"
+          mkdir -p "$USER_SITE"
+          export PYTHONPATH="$USER_SITE${PYTHONPATH:+:$PYTHONPATH}"
+          echo "user site: $USER_SITE"
+          ( if python3 -m pip install -q faster-whisper numpy "sherpa-onnx==2.0.4"; then
               echo "pip install exit=0"; touch "$RELAY_PIP_SENTINEL"
             else
               echo "pip install FAILED"; touch "$RELAY_PIP_SENTINEL.failed"
@@ -418,3 +429,74 @@ jobs:
             --greeting-url "$GREETING_URL" \
             --wait-seconds "$WAIT_SECONDS" \
             --max-seconds "$MAX_SECONDS" | tee result.json
+
+      # Cold-runner STT proof (no SIP, no call): exactly the
+      # out-slvjib shape -- background pip, python process starts
+      # BEFORE the install lands, then import + model load +
+      # transcribe a repo WAV. Dispatch mode=stt-test after any
+      # STT/pip/workflow change; PASS line or it did not happen.
+      - name: STT cold test (no call)
+        if: env.SKIP != '1' && env.MODE == 'stt-test'
+        run: |
+          export RELAY_PIP_SENTINEL="$RUNNER_TEMP/pip-done"
+          rm -f "$RELAY_PIP_SENTINEL" "$RELAY_PIP_SENTINEL.failed"
+          USER_SITE="$(python3 -m site --user-site)"
+          mkdir -p "$USER_SITE"
+          export PYTHONPATH="$USER_SITE${PYTHONPATH:+:$PYTHONPATH}"
+          echo "user site: $USER_SITE"
+          python3 -c "import sys; print('python:', sys.version); print('sys.path:', sys.path)"
+          python3 -m pip --version
+          ( if python3 -m pip install -q faster-whisper numpy "sherpa-onnx==2.0.4"; then
+              echo "pip install exit=0"; touch "$RELAY_PIP_SENTINEL"
+            else
+              echo "pip install FAILED"; touch "$RELAY_PIP_SENTINEL.failed"
+            fi ) &
+          python3 - <<'PY'
+          import os, site, sys, time, wave
+          # Process started before pip finished: reproduce, then
+          # prove the fix. Strip the user site from sys.path to
+          # recreate the exact out-slvjib state (dir absent at
+          # interpreter start), so relay's helper -- not just the
+          # PYTHONPATH belt -- is what gets proven.
+          user_site = site.getusersitepackages()
+          sys.path = [p for p in sys.path if p != user_site]
+          print("stripped user site from sys.path:", user_site)
+          try:
+              import faster_whisper  # noqa
+              print("pre-sentinel import: already available")
+          except Exception as exc:
+              print(f"pre-sentinel import fails as expected: {exc}")
+          sentinel = os.environ["RELAY_PIP_SENTINEL"]
+          deadline = time.time() + 300
+          while not os.path.exists(sentinel) and time.time() < deadline:
+              if os.path.exists(sentinel + ".failed"):
+                  raise SystemExit("STT-TEST FAIL: pip failed")
+              time.sleep(0.5)
+          print("pip sentinel seen")
+          from relay import ensure_pip_packages_visible
+          ensure_pip_packages_visible()
+          import numpy as np
+          from faster_whisper import WhisperModel
+          print("imports OK after sentinel:", np.__version__)
+          started = time.time()
+          model = WhisperModel("base", device="cpu",
+                               compute_type="int8", cpu_threads=2)
+          print(f"model loaded in {time.time()-started:.1f}s")
+          with wave.open("greeting-1.wav") as w:
+              rate, frames = w.getframerate(), w.readframes(w.getnframes())
+          audio = np.frombuffer(frames, dtype=np.int16).astype(
+              np.float32) / 32768.0
+          if rate != 16000:
+              n = max(1, int(len(audio) * 16000 / rate))
+              audio = np.interp(np.linspace(0, len(audio) - 1, n),
+                                np.arange(len(audio)),
+                                audio).astype(np.float32)
+          segments, _ = model.transcribe(
+              audio, beam_size=1, language="en",
+              without_timestamps=True, temperature=0.0)
+          text = " ".join(s.text.strip() for s in segments).strip()
+          print(f"transcript chars={len(text)}")
+          if len(text) < 5:
+              raise SystemExit("STT-TEST FAIL: empty transcript")
+          print("STT-TEST PASS")
+          PY
