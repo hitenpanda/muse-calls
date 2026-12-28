@@ -24,8 +24,9 @@ Why ctypes on libopus instead of a pip package:
 Media parameters (RFC 7587 / RFC 6716):
   - 48kHz mono s16 PCM internally, 20ms frames (960 samples, 1920 bytes).
   - RTP clock 48000, timestamp increment 960/frame, dynamic PT 111.
-  - Encoder: APPLICATION_VOIP, 32kbps VBR, complexity 5, in-band FEC on
-    with packet_loss_perc=10, DTX OFF.
+  - Encoder: APPLICATION_VOIP, 48kbps VBR, complexity 8, in-band FEC on
+    with packet_loss_perc=15, DTX OFF (raised 2026-12-28: Hiten
+    reported clarity drops live; bandwidth is not the constraint).
     DTX off justification: our sender emits a frame every 20ms for the
     whole call by design (silence keepalive; the stream must never stall
     or the far end / NAT binding times out). DTX would only shrink those
@@ -50,9 +51,9 @@ FRAME_BYTES = FRAME_SAMPLES * 2                     # 1920, s16 mono
 TS_INCREMENT = FRAME_SAMPLES                        # RTP clock = 48kHz
 DEFAULT_OPUS_PT = 111
 TELEPHONE_EVENT_PT = 101
-DEFAULT_BITRATE = 32000
-DEFAULT_COMPLEXITY = 5
-DEFAULT_PACKET_LOSS_PERC = 10
+DEFAULT_BITRATE = 48000
+DEFAULT_COMPLEXITY = 8
+DEFAULT_PACKET_LOSS_PERC = 15
 
 # libopus constants
 _OPUS_APPLICATION_VOIP = 2048
