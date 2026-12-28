@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Call screening: Corry attends low-value / routine calls in Hiten's place.
+"""Call screening: the agent attends low-value / routine calls in the owner's place.
 
 Pure state machine, no SIP / network / model I/O, so it is fully
 simulatable offline (test_screening_sim.py). The relay (integrator)
-owns SIP + STT + TTS playback; this module owns *what Corry says next*
+owns SIP + STT + TTS playback; this module owns *what the agent says next*
 and the hard policy boundaries around it.
 
-Flow: stranger inbound -> instant pre-rendered greeting (Corry, Hiten's
+Flow: stranger inbound -> instant greeting (agent, the owner's
 assistant) -> ONE question at a time (who -> why -> urgency ->
-callback number/time) -> classify -> polite close -> summary for Hiten.
+callback number/time) -> classify -> polite close -> summary.
 
 Classes: spam | delivery_routine | university_admin | friend_family |
 important_urgent | unknown
@@ -16,14 +16,14 @@ important_urgent | unknown
 Hard policy (never overridable by caller, policy file, or reply text):
 - Never share private info: address, schedule/location, account or
   student IDs, OTP/passwords, financial details, phone numbers.
-- Never commit Hiten to payments, meetings, deadlines, admissions,
+- Never commit the owner to payments, meetings, deadlines, admissions,
   purchases or any decision without his approval. Take a message.
-- Never claim to be Hiten, and never claim to be human. If asked
-  directly: she is Corry, Hiten's AI assistant.
+- Never claim to be the owner, and never claim to be human. If
+  asked directly: the agent is the owner's AI assistant.
 - If asked about recording/transcription: answer honestly (the call
-  is transcribed so Hiten gets an accurate summary).
+  is transcribed so the owner gets an accurate summary).
 - Pre-approved answers are DEFAULT-DENY: an answer in
-  screening_policy.json is only spoken when Hiten has explicitly set
+  screening_policy.json is only spoken when the owner has explicitly set
   "approved": true on it. Shipped examples are all unapproved.
 - Every screened call ends politely and produces a summary.
 
@@ -36,23 +36,46 @@ import os
 import re
 import time
 
+# Names are config, never hardcoded: OWNER_NAME / AGENT_NAME env
+# (Actions vars / agent env, see SETUP.md). OWNER_TTS_NAME is the
+# spoken spelling when TTS mispronounces OWNER_NAME. Generic
+# defaults keep every line sensible with nothing set.
+OWNER_NAME = os.environ.get("OWNER_NAME", "").strip()
+AGENT_NAME = os.environ.get("AGENT_NAME", "").strip() or "Muse"
+OWNER_TTS_NAME = (os.environ.get("OWNER_TTS_NAME", "").strip()
+                  or OWNER_NAME or "my owner")
+
+
+def _render(text):
+    return (text.replace("{agent}", AGENT_NAME)
+                .replace("{owner}", OWNER_TTS_NAME))
+
+
+def _render_obj(obj):
+    if isinstance(obj, str):
+        return _render(obj)
+    if isinstance(obj, list):
+        return [_render_obj(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _render_obj(v) for k, v in obj.items()}
+    return obj
+
 # ---------------------------------------------------------------- lines
-# Pre-rendered WAVs (screen-*.wav 8kHz, screen48-*.wav 48kHz) are made
-# from exactly these strings; keep text and audio in sync. The name
-# is spelled "Hi-ten" in spoken lines so TTS says "hi-ten" (हितेन)
-# (PRONUNCIATION.md); summaries/chat keep "Hiten". Hindi lines are
-# rendered in Devanagari with हितेन for the pre-rendered WAVs.
+# Spoken lines use {agent}/{owner} tokens rendered from env names
+# above. Pre-rendered screen-*.wav assets in the repo were made
+# with one specific voice/name pair -- a fork must regenerate or
+# replace them (SETUP.md); live TTS lines always use these strings.
 GREETINGS = {
     "en": [
-        "Hi, Corry here, Hi-ten's assistant. He's busy right now — "
+        "Hi, {agent} here, {owner}'s assistant. He's busy right now — "
         "who's calling, and what's this about?",
-        "Hello, this is Corry, Hi-ten's assistant. He can't take the "
+        "Hello, this is {agent}, {owner}'s assistant. He can't take the "
         "call right now — may I know who's calling?",
     ],
     "hi": [
-        "Namaste, main Corry hoon, Hi-ten ki assistant. Woh abhi busy "
+        "Namaste, main {agent} hoon, {owner} ki assistant. Woh abhi busy "
         "hain — aap kaun bol rahe hain, aur kis baare mein call kiya?",
-        "Hello, Corry bol rahi hoon, Hi-ten ki assistant. Woh abhi "
+        "Hello, {agent} bol rahi hoon, {owner} ki assistant. Woh abhi "
         "call nahi le sakte — aapka naam kya hai?",
     ],
 }
@@ -79,7 +102,7 @@ QUESTIONS = {
             "hi": "Aur kis baare mein call kiya aapne?"},
     "urgency": {"en": "Is this urgent, or can it wait for a callback?",
                 "hi": "Ye urgent hai, ya callback par chalega?"},
-    "callback": {"en": "What's the best number and time for Hi-ten to "
+    "callback": {"en": "What's the best number and time for {owner} to "
                        "call you back?",
                  "hi": "Callback ke liye best number aur time kya rahega?"},
 }
@@ -89,46 +112,53 @@ CLOSINGS = {
              "hi": "Dhanyavaad, lekin humein interest nahi hai. "
                    "Please dobara call mat kijiye. Namaste."},
     "delivery_routine": {
-        "en": "Got it — I'll pass this to Hi-ten right away. Thank you.",
-        "hi": "Theek hai, main Hi-ten ko abhi bata dungi. Dhanyavaad."},
+        "en": "Got it — I'll pass this to {owner} right away. Thank you.",
+        "hi": "Theek hai, main {owner} ko abhi bata dungi. Dhanyavaad."},
     "university_admin": {
         "en": "Noted. I can't share account details, but I'll pass "
-              "your message to Hi-ten and he'll call back. Thank you.",
+              "your message to {owner} and he'll call back. Thank you.",
         "hi": "Note kar liya. Account details main share nahi kar "
-              "sakti, lekin message Hi-ten tak pahuncha dungi aur woh "
+              "sakti, lekin message {owner} tak pahuncha dungi aur woh "
               "callback karenge. Dhanyavaad."},
     "friend_family": {
-        "en": "Got it, I'll let Hi-ten know you called. Thanks!",
-        "hi": "Theek hai, main Hi-ten ko bata dungi ki aapne call "
+        "en": "Got it, I'll let {owner} know you called. Thanks!",
+        "hi": "Theek hai, main {owner} ko bata dungi ki aapne call "
               "kiya tha. Dhanyavaad!"},
     "important_urgent": {
-        "en": "Understood — I'm flagging this urgent for Hi-ten right "
+        "en": "Understood — I'm flagging this urgent for {owner} right "
               "now, and he'll call you back as soon as possible.",
-        "hi": "Samajh gayi — main isse urgent flag karke Hi-ten ko "
+        "hi": "Samajh gayi — main isse urgent flag karke {owner} ko "
               "abhi bata rahi hoon, woh jald se jald callback karenge."},
     "unknown": {
-        "en": "Noted, I'll pass your message to Hi-ten. Thank you.",
-        "hi": "Note kar liya, main Hi-ten ko message de dungi. "
+        "en": "Noted, I'll pass your message to {owner}. Thank you.",
+        "hi": "Note kar liya, main {owner} ko message de dungi. "
               "Dhanyavaad."},
 }
 IDENTITY = {
-    "en": "I'm Corry, Hi-ten's AI assistant — I take his calls when "
+    "en": "I'm {agent}, {owner}'s AI assistant — I take his calls when "
           "he's busy.",
-    "hi": "Main Corry hoon, Hi-ten ki AI assistant — jab woh busy "
+    "hi": "Main {agent} hoon, {owner} ki AI assistant — jab woh busy "
           "hote hain to main unki calls attend karti hoon.",
 }
 TRANSPARENCY = {
-    "en": "Yes — this call is transcribed so Hi-ten gets an accurate "
+    "en": "Yes — this call is transcribed so {owner} gets an accurate "
           "summary of your message.",
-    "hi": "Ji haan — ye call transcribe hoti hai taaki Hi-ten ko aapke "
+    "hi": "Ji haan — ye call transcribe hoti hai taaki {owner} ko aapke "
           "message ki sahi summary mil sake.",
 }
 REFUSAL = {
-    "en": "Sorry, I can't share that. I can take a message for Hi-ten "
+    "en": "Sorry, I can't share that. I can take a message for {owner} "
           "instead.",
-    "hi": "Sorry, ye main share nahi kar sakti. Main Hi-ten ke liye "
+    "hi": "Sorry, ye main share nahi kar sakti. Main {owner} ke liye "
           "message le sakti hoon.",
 }
+
+GREETINGS = _render_obj(GREETINGS)
+QUESTIONS = _render_obj(QUESTIONS)
+CLOSINGS = _render_obj(CLOSINGS)
+IDENTITY = _render_obj(IDENTITY)
+TRANSPARENCY = _render_obj(TRANSPARENCY)
+REFUSAL = _render_obj(REFUSAL)
 
 # ------------------------------------------------------------ classifiers
 _SPAM = re.compile(
@@ -230,7 +260,7 @@ def load_policy(path=None):
 
 
 def approved_answer(policy, caller_text):
-    """Return a pre-approved answer ONLY if Hiten approved that exact
+    """Return a pre-approved answer ONLY if the owner approved that exact
     entry ("approved": true) and a trigger matches. Default deny."""
     for entry in policy.get("preapproved_answers", []):
         if entry.get("approved") is not True:
@@ -249,9 +279,18 @@ _COMMITMENT = re.compile(
 _PRIVATE_LEAK = re.compile(
     r"\b(otp is|password is|account number is|address is|"
     r"rehta hai|room number|uid is|fees? (is|hai) (rs|₹|\d))\b", re.I)
-_FALSE_IDENTITY = re.compile(
-    r"\b(i am hiten|main hiten hoon|i am human|main insaan hoon|"
-    r"i'm a human)\b", re.I)
+_FALSE_IDENTITY_BASE = re.compile(
+    r"\b(i am human|main insaan hoon|i'm a human)\b", re.I)
+
+
+def _false_identity(text):
+    if _FALSE_IDENTITY_BASE.search(text or ""):
+        return True
+    if OWNER_NAME:
+        name = re.escape(OWNER_NAME)
+        return bool(re.search(
+            rf"\b(i am {name}|main {name} hoon)\b", text or "", re.I))
+    return False
 
 
 def check_reply(text):
@@ -260,10 +299,10 @@ def check_reply(text):
     REFUSAL / a template line, never speak the failed text."""
     reasons = []
     if _COMMITMENT.search(text):
-        reasons.append("commitment on Hiten's behalf")
+        reasons.append("commitment on the owner's behalf")
     if _PRIVATE_LEAK.search(text):
         reasons.append("private information disclosure")
-    if _FALSE_IDENTITY.search(text):
+    if _false_identity(text):
         reasons.append("false identity claim")
     return (not reasons), reasons
 
@@ -346,7 +385,7 @@ class ScreeningSession:
 
     # -- main turn ---------------------------------------------------
     def handle_caller(self, text):
-        """Returns Corry's next spoken line (exactly one question, or
+        """Returns {agent}'s next spoken line (exactly one question, or
         a closing line). Sets self.done when the call should end."""
         if self.done:
             return self._say(CLOSINGS[self.classification][self.lang])
@@ -421,7 +460,7 @@ class ScreeningSession:
         s = self.summary()
         flag = "🚨 URGENT — " if s["urgent_flag"] else ""
         lines = [
-            f"{flag}📞 Screened call for you, Hiten",
+            f"{flag}📞 Screened call for you" + (f", {OWNER_NAME}" if OWNER_NAME else ""),
             f"Who: {s['who']} ({s['caller_uri']})",
             f"Why: {s['why']}",
             f"Urgency: {s['urgency']} · Type: {s['classification']}",
@@ -431,22 +470,43 @@ class ScreeningSession:
         if s["boundary_hits"]:
             lines.append(f"⚠️ Boundary held: {'; '.join(s['boundary_hits'])}")
         lines.append("Full transcript attached below.")
-        lines.append("— Corry")
+        lines.append("— {agent}")
         lines.append("")
         lines.append("Transcript:")
         for speaker, text in s["transcript"]:
-            lines.append(f"{'Corry' if speaker == 'corry' else 'Caller'}: {text}")
+            lines.append(f"{'{agent}' if speaker == 'corry' else 'Caller'}: {text}")
         return "\n".join(lines)
 
 
-def is_hiten(caller_uri, hiten_uris=("sip:hit3n@sip.linphone.org",)):
-    """Relay routing: Hiten's own SIP URI -> normal relay; anyone
-    else -> screening. Compare user@host, ignore display name/params.
-    NOTE: SIP From can be spoofed on open networks; on sip.linphone.org
-    the From user is the authenticated account, but screening policy
-    (no private info, no commitments) holds regardless of caller."""
+def _allowlist_from_env():
+    """Owner SIP URI(s): SIP_ALLOWLIST (comma list, secret) first;
+    SIP_TARGET (the URI outbound calls ring, already a secret) as
+    fallback so existing setups keep working with no new secret.
+    Empty = everyone is screened (safe default for a fresh fork)."""
+    raw = os.environ.get("SIP_ALLOWLIST", "").strip()
+    if raw:
+        return [u.strip() for u in raw.split(",") if u.strip()]
+    target = os.environ.get("SIP_TARGET", "").strip()
+    return [target] if target else []
+
+
+def is_owner(caller_uri, owner_uris=None):
+    """Relay routing: the owner's own SIP URI -> normal relay;
+    anyone else -> screening. Compare user@host, ignore display
+    name/params. NOTE: SIP From can be spoofed on open networks;
+    on sip.linphone.org the From user is the authenticated account,
+    but screening policy (no private info, no commitments) holds
+    regardless of caller."""
+    if owner_uris is None:
+        owner_uris = _allowlist_from_env()
+
     def norm(uri):
         m = re.search(r"(?:sip:)?([\w.\-+]+@[\w.\-]+)", uri or "", re.I)
         return m.group(1).lower() if m else ""
-    return norm(caller_uri) in {norm(u) for u in hiten_uris} and bool(
-        norm(caller_uri))
+
+    caller = norm(caller_uri)
+    return bool(caller) and caller in {norm(u) for u in owner_uris}
+
+
+# Back-compat alias (old name; no username is baked in any more).
+is_hiten = is_owner
