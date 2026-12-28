@@ -155,7 +155,7 @@ class Brain:
         hinglish = language in ("hi", "ur")
         style = (
             "Reply in Hinglish: Hindi written in Roman script mixed with "
-            "English, exactly like he speaks. Example: 'Haan Hittin, samajh "
+            "English, exactly like he speaks. Example: 'Haan Hi-ten, samajh "
             "gayi, main abhi kar deti hoon.'"
             if hinglish else
             "Reply in English only, since he spoke English.")
@@ -200,9 +200,18 @@ class Call:
     """
 
     FRAME = 320          # 20ms of 8kHz mono s16 (instance attr on opus)
-    SILENCE_END = 0.75   # s silence ends utterance (2026-12-28 live:
+    SILENCE_END = 0.60   # s silence ends utterance (2026-12-28:
     # 0.4 split sentences mid-thought -> Corry interrupted him;
-    # collect_combined adds a short resume-grace on top)
+    # 0.75 made every reply pause long. 0.60 + collect_combined's
+    # adaptive resume grace keeps total pause tolerance ~1.0s for
+    # unknown/incomplete endings, ~0.75s only when the partial
+    # already sounds complete, and STT starts 0.15s earlier.
+    # Tentative decode (below) overlaps STT with this wait.)
+    TENTATIVE_SILENCE = 0.30  # s silence -> start STT decode
+    # tentatively (on_tentative) before the endpoint confirms; if
+    # he resumes, the tentative decode is discarded/replaced, if
+    # not, join() reuses it -- decode overlaps the endpoint wait
+    # instead of starting after it (~0.3s off every reply pause).
     MIN_SPEECH = 0.25    # s of speech for a valid utterance ("haan")
 
     def __init__(self, client, remote_ip, remote_port, codec,
@@ -242,6 +251,7 @@ class Call:
         self._idle.set()
         self.vad_speaking = threading.Event()  # in utterance, not emitted
         self.on_utterance = None  # fn(pcm, start, end): segment STT hook
+        self.on_tentative = None  # fn(pcm, start, end): tentative STT
         self._rtp_seq = None
         self._rtp_source = None   # (addr, ssrc) locked after first pkt
         self._started = False
@@ -946,6 +956,7 @@ class Call:
         cand_score = 0.0
         cand_conf_frames = 0
         far_active_frames = 0
+        tentative_fired = False  # tentative STT sent this pause
         cand_window = self._collections.deque(maxlen=15)
         conf_frames = 0       # voiced-confidence frames in utterance
         echo_contaminated = False
@@ -961,6 +972,30 @@ class Call:
                     and conf_frames >= 0.6 * max(voiced_frames, 1)):
                 return 0.20
             return None
+
+        def maybe_tentative(now):
+            # Start STT decode at TENTATIVE_SILENCE, before the
+            # endpoint confirms: decode overlaps the endpoint wait.
+            # If he resumes, tentative_fired clears and a later
+            # pause fires a fresh tentative with the longer audio;
+            # SegmentStt reuses a tentative only on exact PCM
+            # length match, so resumed speech is never answered
+            # from the stale tentative transcript.
+            nonlocal tentative_fired
+            if (tentative_fired or self.on_tentative is None
+                    or not speech_at or not last_voice
+                    or now - last_voice <= self.TENTATIVE_SILENCE
+                    or voiced_frames * 0.02
+                    < (effective_min_speech() or self.MIN_SPEECH)):
+                return
+            tentative_fired = True
+            try:
+                pcm = self._trim_pcm(
+                    buffer, voiced_frames * 0.02, voiced_frames,
+                    buffer_frames, trailing_silence_frames)
+                self.on_tentative(pcm, speech_at, last_voice)
+            except Exception:  # noqa: BLE001 - never kill VAD
+                pass
 
         while not self.stop.is_set():
             try:
@@ -1077,6 +1112,7 @@ class Call:
             cand_packets, cand_score, cand_conf_frames = [], 0.0, 0
             if packet is None:
                 # No packets arriving: still endpoint on wall-clock.
+                maybe_tentative(now)
                 if speech_at and last_voice \
                         and now - last_voice > self.SILENCE_END:
                     self._emit(buffer, speech_at, last_voice,
@@ -1088,6 +1124,7 @@ class Call:
                     conf_frames = 0
                     echo_contaminated = False
                     continuation = False
+                    tentative_fired = False
                     self.vad_speaking.clear()
                 continue
             # Level: post-AEC unexplained energy while far-end echo
@@ -1124,10 +1161,12 @@ class Call:
                     conf_frames += 1
                 trailing_silence_frames = 0
                 last_voice = now
+                tentative_fired = False
             elif speech_at is not None:
                 buffer.extend(packet)
                 buffer_frames += 1
                 trailing_silence_frames += 1
+                maybe_tentative(now)
                 if now - last_voice > self.SILENCE_END:
                     self._emit(buffer, speech_at, last_voice,
                                voiced_frames, buffer_frames,
@@ -1138,6 +1177,7 @@ class Call:
                     conf_frames = 0
                     echo_contaminated = False
                     continuation = False
+                    tentative_fired = False
                     self.vad_speaking.clear()
                 # else: still in utterance; vad_speaking stays set so
                 # collect_combined can wait for a resumed segment.
@@ -1167,9 +1207,32 @@ class Call:
                 conf_frames = 0
                 trailing_silence_frames = 0
                 continuation = True
+                tentative_fired = False
                 speech_at = now - 0.4
                 last_voice = now
 
+
+    def _trim_pcm(self, buffer, voiced_s, voiced_frames=None,
+                  buffer_frames=None, trailing_silence_frames=None):
+        """Trim only actual trailing silence to a 0.16s tail:
+        mid-sentence pauses must never trim speech off the end.
+        Shared by _emit and tentative STT so both produce byte-
+        identical PCM when no new speech arrives (join() reuses
+        the tentative decode only on an exact length match)."""
+        frame_bytes = self.FRAME
+        if buffer_frames and trailing_silence_frames is not None:
+            drop = max(0, trailing_silence_frames - 8)
+            keep_frames = max(1, buffer_frames - drop)
+            return bytes(buffer[:keep_frames * frame_bytes])
+        if buffer_frames:
+            keep_frames = min(buffer_frames, 20 + voiced_frames + 8)
+            trailing = buffer_frames - 20 - voiced_frames
+            if trailing > 8:
+                keep_frames = buffer_frames - (trailing - 8)
+            return bytes(buffer[:keep_frames * frame_bytes])
+        keep_s = 0.4 + voiced_s + 0.15
+        return bytes(buffer[:int(
+            keep_s * getattr(self, "sample_rate", 8000) * 2)])
 
     def _emit(self, buffer, speech_at, last_voice,
               voiced_frames=None, buffer_frames=None, min_speech=None,
@@ -1179,22 +1242,9 @@ class Call:
         voiced_s = (voiced_frames * 0.02 if voiced_frames is not None
                     else last_voice - speech_at)
         if buffer and voiced_s >= (min_speech or self.MIN_SPEECH):
-            # Trim only actual trailing silence to a 0.16s tail:
-            # mid-sentence pauses must never trim speech off the end.
-            frame_bytes = self.FRAME
-            if buffer_frames and trailing_silence_frames is not None:
-                drop = max(0, trailing_silence_frames - 8)
-                keep_frames = max(1, buffer_frames - drop)
-                pcm = bytes(buffer[:keep_frames * frame_bytes])
-            elif buffer_frames:
-                keep_frames = min(buffer_frames, 20 + voiced_frames + 8)
-                trailing = buffer_frames - 20 - voiced_frames
-                if trailing > 8:
-                    keep_frames = buffer_frames - (trailing - 8)
-                pcm = bytes(buffer[:keep_frames * frame_bytes])
-            else:
-                keep_s = 0.4 + voiced_s + 0.15
-                pcm = bytes(buffer[:int(keep_s * getattr(self, "sample_rate", 8000) * 2)])
+            pcm = self._trim_pcm(buffer, voiced_s, voiced_frames,
+                                 buffer_frames,
+                                 trailing_silence_frames)
             # Submit STT hook BEFORE queueing utterance so serve()
             # cannot wake up and call join() before on_segment()
             # registers the future (which caused double decode).
@@ -1433,7 +1483,7 @@ def main():
     parser.add_argument("--config", required=True)
     parser.add_argument("mode", choices=["listen", "call"])
     parser.add_argument("--greeting", default=(
-        "Hi Hittin, Corry here. Boliye, kya kaam hai?"))
+        "Hi Hi-ten, Corry here. Boliye, kya kaam hai?"))
     parser.add_argument("--wait-seconds", type=int, default=600)
     parser.add_argument("--max-seconds", type=int, default=600)
     args = parser.parse_args()
