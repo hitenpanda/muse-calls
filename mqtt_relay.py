@@ -47,8 +47,9 @@ import threading
 import time
 import urllib.parse
 import uuid
+from envutil import env_str
 
-BROKER = os.environ.get("MQTT_BROKER", "broker.emqx.io")
+BROKER = env_str("MQTT_BROKER", "broker.emqx.io")
 PORT = 8084
 PATH = "/mqtt"
 NAMESPACE = (os.environ.get("MQTT_NAMESPACE", "").strip()
