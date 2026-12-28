@@ -566,7 +566,7 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
           flush_playback=None, queue_pcm=None, mode="hiten",
           caller_uri="", greeting_variant=0, sample_rate=8000,
           play_wav_file=None, play_hold=None,
-          hold_after=4.0):
+          hold_after=8.0):
     """Turn loop, factored out of main() for simulation testing.
 
     transcribe(pcm_bytes) -> (text, language)
@@ -724,10 +724,16 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
         chunk_gap_since = None
         wait_started = time.time()
         extra_fillers = 0
-        next_filler_at = wait_started + 12
-        # Hold state (Hiten rule: max 5s pause). If no reply by
-        # hold_after from wait start (or agent sends --hold), announce
-        # + soothing music until reply/barge-in. Hiten mode only.
+        # Filler/ack covers 0-8s (max-5s pause rule): one more ack
+        # ~5s after speech end if no reply audio yet.
+        next_filler_at = speech_end + 5
+        # Hold state: announcement+music ONLY for genuinely long
+        # work — no reply audio started by hold_after (8s) after
+        # SPEECH END (live bug 2026-12-28: 4s from wait-start fired
+        # on every normal reply, and the reply flushed the ~6.7s
+        # announcement before music ever started). Agent --hold
+        # only extends the wait; it never starts hold early.
+        hold_at = speech_end + hold_after
         hold_stop = threading.Event()
         hold_thread = [None]
         hold_started = [False]
@@ -754,12 +760,19 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                 stop_hold()
                 log_timing("hold_barge_in", turn=turn)
                 break
+            if turn in getattr(bus, "hold_turns", set()):
+                # Agent flagged long work: extend wait, no early hold.
+                reply_deadline = min(deadline, time.time() + 300)
+            _ch = getattr(bus, "chunks", None)
+            _reply_started = (
+                turn in getattr(bus, "replies", {})
+                or (_ch is not None
+                    and getattr(_ch, "played_any", False)
+                    and getattr(bus, "chunk_turn_played", None) == turn))
             if not hold_started[0] and play_hold is not None \
-                    and mode == "hiten" and (
-                        turn in getattr(bus, "hold_turns", set())
-                        or time.time() - wait_started > hold_after):
+                    and mode == "hiten" and not _reply_started \
+                    and time.time() >= hold_at:
                 start_hold()
-                # Long task: extend wait to hold cap (300s).
                 reply_deadline = min(deadline, time.time() + 300)
             chunks = getattr(bus, "chunks", None)
             if hold_started[0] and chunks is not None \
@@ -854,7 +867,7 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                     and not hold_started[0] \
                     and not call.ended.is_set():
                 extra_fillers += 1
-                next_filler_at = time.time() + 12
+                next_filler_at = time.time() + 12  # then sparse
                 threading.Thread(target=play_filler,
                                  daemon=True).start()
             bus.reply_event.wait(timeout=0.1)
@@ -1358,14 +1371,28 @@ def main():
                 print(f"hold music load failed: {type(exc).__name__}",
                       file=sys.stderr)
                 return
+            # Low volume under speech level (was full RMS ~4100).
+            import array as _array
+            _samples = _array.array("h")
+            _samples.frombytes(music[:len(music) // 2 * 2])
+            for _i in range(len(_samples)):
+                _samples[_i] = int(_samples[_i] * 0.35)
+            music = _samples.tobytes()
             frame = call.FRAME
+            music_frames = 0
             music_since = time.time()
             checkin = 1
             while not stop_event.is_set() and not call.ended.is_set():
                 for i in range(0, len(music), frame):
                     if stop_event.is_set() or call.ended.is_set():
+                        log_timing("hold_music_end",
+                                   frames=music_frames)
                         return
                     call.queue_pcm(music[i:i + frame])
+                    music_frames += 1
+                    if music_frames % 250 == 0:
+                        log_timing("hold_music_frames",
+                                   frames=music_frames)
                     # Pace: one 20ms frame per ~18ms keeps ~0.5s
                     # queued max; flush stays instant.
                     time.sleep(0.018)
