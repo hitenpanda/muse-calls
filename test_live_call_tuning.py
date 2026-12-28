@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Proof for Hiten's 2026-12-28 live-call fixes (out-vqpuql):
+"""Proof for Owner's 2026-12-28 live-call fixes (out-vqpuql):
 instant+unique greeting, fewer fillers, no mid-sentence interrupt,
 faster/consistent reply path constants, clarity settings, STT
 prompt/resample. Offline, no live call."""
@@ -23,18 +23,18 @@ def check(name, cond, extra=""):
     if not cond:
         FAILS.append(name)
 
-# 1. HARD RULE: nothing pre-recorded for Hiten except hold music.
+# 1. HARD RULE: nothing pre-recorded for Owner except hold music.
 # Greeting = live-spoken unique suggested line (24, all distinct);
-# no greeting/filler WAV is referenced by the hiten path.
+# no greeting/filler WAV is referenced by the owner path.
 check("24 unique greeting suggestions",
       len(relay.GREETING_SUGGESTIONS) == 24
       and len(set(relay.GREETING_SUGGESTIONS)) == 24)
 rsrc_early = open(os.path.join(os.path.dirname(__file__), "relay.py")).read()
-check("no greeting/filler WAV playback for hiten",
+check("no greeting/filler WAV playback for owner",
       "greeting-{variant}" not in rsrc_early
       and "filler-{variant}" not in rsrc_early
       and "play_wait_filler" not in rsrc_early)
-check("play_filler is None for hiten (screening only)",
+check("play_filler is None for owner (screening only)",
       'play_filler = (play_screening_ack if mode == "screening"' in rsrc_early
       and "else None)" in rsrc_early)
 check("greeting not blocked by STT load join in run_call",
@@ -51,12 +51,16 @@ for seed in range(50):
 check("RotationBag: 50 seeds x48 picks, no back-to-back, full cycles", True)
 
 # 2. Filler/hold timing constants
-check("filler only after 7s, hold after 10.5s",
-      relay.FILLER_AFTER_S == 7.0 and relay.HOLD_AFTER_S == 10.5
-      and relay.FILLER_AFTER_S < relay.HOLD_AFTER_S)
+check("filler only after 7s; HOLD_AFTER_S legacy (no auto music)",
+      relay.FILLER_AFTER_S == 7.0 and relay.HOLD_AFTER_S == 10.5)
 
 # 3. Endpointing: silence end + resume grace + incomplete detection
-check("SILENCE_END 0.75s (was 0.4)", Call.SILENCE_END == 0.75)
+check("SILENCE_END 0.65s + tentative 0.20s (whole-thing listening; "
+      "graces 0.35/0.45/1.6 de-fragment turns)",
+      Call.SILENCE_END == 0.65 and Call.TENTATIVE_SILENCE == 0.20
+      and relay.RESUME_GRACE_S == 0.45
+      and relay.RESUME_GRACE_COMPLETE_S == 0.35
+      and relay.RESUME_GRACE_INCOMPLETE_S == 1.6)
 check("incomplete endings detected",
       relay.sentence_looks_incomplete("reply faster but")
       and relay.sentence_looks_incomplete("and I was saying that if")
@@ -107,9 +111,9 @@ check("incomplete sentence: waits, recombines late resume",
       len(items) == 2 and dt >= 1.4, f"(items={len(items)} dt={dt:.2f})")
 
 # 4/5. Clarity: opus bitrate/complexity/FEC + jitter depth in code
-check("opus 48kbps complexity 8 loss 15%",
-      om.DEFAULT_BITRATE == 48000 and om.DEFAULT_COMPLEXITY == 8
-      and om.DEFAULT_PACKET_LOSS_PERC == 15)
+check("opus 64kbps complexity 10 loss 10%",
+      om.DEFAULT_BITRATE == 64000 and om.DEFAULT_COMPLEXITY == 10
+      and om.DEFAULT_PACKET_LOSS_PERC == 10)
 src = open(os.path.join(os.path.dirname(__file__), "converse.py")).read()
 check("jitter depth 6 frames (120ms)", "depth_frames=6" in src)
 if om.OPUS_AVAILABLE:
@@ -129,7 +133,7 @@ check("STT domain prompt + anti-aliased decimation + normalize",
       and "Level-normalize" in rsrc)
 check("live greeting suggestion + persisted rotation",
       "greeting_suggestion" in rsrc and "rotation-state.json" in rsrc
-      and "Greet Hiten LIVE" in rsrc)
+      and "LIVE right now" in rsrc)
 
 
 # Serve-level: greeting turn emitted immediately with live unique
@@ -180,9 +184,9 @@ threading.Timer(1.2, lambda: (bus.replies.__setitem__(2, _wav()),
                               bus.reply_event.set())).start()
 threading.Timer(1.6, call.ended.set).start()
 relay.serve(call, bus, "sim-tuning", time.time()+6,
-            lambda pcm: ("hello corry", "en"),
+            lambda pcm: ("hello agent", "en"),
             lambda pcm: events.append("reply") or "played",
-            None,  # play_filler=None exactly as hiten wiring
+            None,  # play_filler=None exactly as owner wiring
             put_file_fn=lambda *a: None, get_file_fn=lambda p: None,
             play_hold=lambda lang, stop: (events.append("music"), stop.wait(3)),
             request_greeting=True,
@@ -190,12 +194,12 @@ relay.serve(call, bus, "sim-tuning", time.time()+6,
             filler_on_stt=False)
 greet = [pl for _t, pl in bus.published if pl.get("type") == "greeting"]
 check("serve emits live greeting turn immediately w/ unique suggestion",
-      len(greet) == 1 and "Greet Hiten LIVE" in greet[0]["text"]
+      len(greet) == 1 and "LIVE right now" in greet[0]["text"]
       and relay.GREETING_SUGGESTIONS[3] in greet[0]["text"]
       and bus.published[0][0] - t_start < 0.5,
       f"(dt={bus.published[0][0]-t_start:.3f}s)")
-check("long wait: music only, no filler event", events == ["music", "reply"],
-      f"(events={events})")
+check("slow turn, no interim line: NO music, reply only (out-k1cylc)",
+      events == ["reply"], f"(events={events})")
 
 
 # Interim live calm-wait line: plays, does not complete turn,
