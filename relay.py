@@ -73,18 +73,80 @@ REPLY_WAIT_SECONDS = 30
 # inconsistent, clarity drops, transcription errors. Constants here
 # so tests can assert them; do not drift back without live proof.
 FILLER_AFTER_S = 7.0    # one filler only on a genuinely long wait
-HOLD_AFTER_S = 10.5     # hold music only after that, never earlier
-RESUME_GRACE_S = 0.40    # after endpoint, wait this long for him to
+HOLD_AFTER_S = 10.5     # legacy threshold, NO LONGER auto-starts
+                        # music (live out-k1cylc 2026-12-28: music
+                        # at "random times" = this timer firing on
+                        # slow NORMAL turns, wake+STT+TTS >10.5s,
+                        # with no calm-wait line before it). Music
+                        # now starts ONLY after the agent's one
+                        # live interim calm-wait line finishes
+                        # (see serve()); --hold alone only extends
+                        # the reply deadline.
+RESUME_GRACE_S = 0.20    # after endpoint, wait this long for him to
                         # resume before publishing when completeness
                         # is UNKNOWN (no partial/tentative text yet).
-                        # SILENCE_END 0.60 + 0.40 = 1.0s pause
-                        # tolerance (was 0.75+0.35=1.1s); incomplete
-                        # partials still stretch far beyond this.
-RESUME_GRACE_COMPLETE_S = 0.15  # partial already sounds complete:
-                        # publish fast (total tolerance 0.75s; if
+                        # SILENCE_END 0.50 + 0.20 = 0.70s pause
+                        # tolerance (was 0.60+0.40=1.0s; cut for
+                        # Hiten's <=3s speech_end->first-audio
+                        # target -- endpoint+grace measured
+                        # 1.02-1.07s live out-gkd8tm/out-k1cylc);
+                        # incomplete partials still stretch to
+                        # 2.2s, resumed speech recombines or
+                        # stale-aborts the reply.
+RESUME_GRACE_COMPLETE_S = 0.10  # partial already sounds complete:
+                        # publish fast (total tolerance 0.60s; if
                         # he adds more, stale-guard aborts the reply)
 RESUME_GRACE_INCOMPLETE_S = 2.2  # partial ends mid-thought:
                         # stretch so a thinking pause is not cut
+STT_RESCUE_CONF = -1.60  # base avg_logprob below this -> small
+                        # rescue. Was -0.95: live out-gkd8tm /
+                        # out-k1cylc (2026-12-28) 7 of 8 rescues
+                        # fired at conf -0.99..-1.56 (normal
+                        # Hinglish), each adding a serial small
+                        # beam-3 decode of 2.9-4.3s after base.
+                        # Those same confs already served as
+                        # base-only early in both calls (small
+                        # still loading) and hearing worked, so
+                        # accept base down to -1.60; rescue only
+                        # empty or truly low-confidence segments
+                        # (e.g. conf -2.31 still rescues).
+
+
+def stt_needs_rescue(text, conf):
+    """True when the fast (base) decode must be rescued by the
+    small tier: empty text, or confidence below STT_RESCUE_CONF.
+    conf=None (no logprobs reported) with text present is
+    accepted -- rescuing it would pay the small decode for no
+    evidence of a bad transcript."""
+    if not (text or "").strip():
+        return True
+    return conf is not None and conf < STT_RESCUE_CONF
+
+
+# Roman-Hinglish sentence prompt (2026-12-28 A/B, synthetic corpus +
+# held-out TTS set, base/en/beam2): the old keyword-list prompt
+# ("Hiten, Corry, Google Sheet, ...") made base translate Hinglish
+# into English or garble it (live: "Al-Azaria", "Awar hi hai",
+# "Echolary"); a natural preceding-transcript prompt in Roman
+# Hinglish keeps the decoder in Hinglish mode. Mean WER corpus
+# 0.63 -> 0.20, held-out 0.80 -> 0.39, G.711 0.73 -> 0.28, decode
+# time unchanged-to-faster. SPEED.md's "initial_prompt hurt" was
+# the keyword style. Env STT_PROMPT overrides; empty = default.
+STT_PROMPT_DEFAULT = (
+    "Hiten Corry se Hinglish mein baat kar raha hai. Haan bolo, "
+    "samajh gaya, theek hai. Corry, sheet check karo, duplicates "
+    "batao, mera limit kitna use hua hai, kal subah call karna "
+    "hai, kaam ho gaya, Google Sheet aur Google Form bhi dekh "
+    "lena. Awaaz saaf aa rahi hai, reply jaldi karo.")
+# Fast tier beam: 2 beat 1 on WER (corpus 0.23 -> 0.20, held-out
+# 0.44 -> 0.39, segment-mode medium 0.53 -> 0.38) at ~+0.1s VM
+# whole-decode; beam 3 was mixed (segment mode worse) and costs
+# more of the <=1.3s final-publish budget. Rescue stays beam 3.
+STT_FAST_BEAM_DEFAULT = 2
+# Near-silence gate (pre-normalize RMS): sentence prompts can echo
+# on pure silence ("Awaaz saaf aa rahi hai." in bench); real speech
+# segments are well above this floor. Skipping also saves a decode.
+STT_SILENCE_RMS = 0.0035
 # HARD RULE (Hiten 2026-12-28 14:04 IST): NOTHING pre-recorded on
 # his calls except hold music on long wait. Greeting is spoken
 # LIVE by Corry (live TTS turn), unique every call; no filler
@@ -92,30 +154,37 @@ RESUME_GRACE_INCOMPLETE_S = 2.2  # partial ends mid-thought:
 # (rotated, persisted) so the agent can speak it instantly without
 # thinking time; the audio is generated live every call.
 GREETING_SUGGESTIONS = [
-    "Hey Hiten, Corry here. Bolo, kya hua?",
-    "Hiten, main Corry. Sun rahi hoon, bolo.",
-    "Hi Hiten! Main aa gayi, batao.",
-    "Are Hiten, Corry bol rahi hoon. Kya kaam hai?",
-    "Hello Hiten, it's Corry. I'm listening.",
-    "Hiten, haan bolo, main yahin hoon.",
-    "Hey, Corry here Hiten. Go ahead.",
-    "Namaste Hiten, Corry hoon. Batao.",
-    "Hi hi Hiten, bolo bolo, sun rahi hoon.",
-    "Hiten, call utha li. Ab bolo.",
-    "Yo Hiten, Corry speaking. What's up?",
-    "Haan Hiten, Corry haazir hai. Bolo.",
-    "Hiten, Corry on the line. Kya scene hai?",
-    "Hey hey, main Corry. Bolo Hiten.",
-    "Hiten, sunai de raha hai? Main Corry.",
-    "Hello hello Hiten, Corry here. Batao na.",
-    "Haan ji Hiten, Corry bol rahi hai.",
-    "Hiten, aa gayi main. Kya karna hai?",
-    "Hey Hiten, it's me Corry. Bolo.",
-    "Sun rahi hoon Hiten, Corry yahin hai.",
-    "Hiten, good to hear you. Bolo, kya hua?",
-    "Main Corry, Hiten. Tum bolo, main sunti hoon.",
-    "Hiten, call connect ho gayi. Shuru karo.",
-    "Hey, Corry speaking. Bolo Hiten, kya baat hai?",
+    # Warm + natural, one short breath, always names Corry (he
+    # must know who called) and Hiten. Rewritten 2026-12-28 after
+    # out-k1cylc ("greetings not good"): old list had slang/demanding
+    # lines ("Yo Hiten", "Kya scene hai?", "call utha li. Ab bolo",
+    # "bolo bolo") and English fragments inside Hindi-TTS lines,
+    # which synthesise mangled. Hindi lines are pure Hinglish for
+    # Hindi TTS; English lines pure English. No repeated "bolo".
+    "Haan Hiten, main Corry. Kaise ho?",
+    "Hi Hiten, it's Corry. How are you?",
+    "Hiten, Corry bol rahi hoon. Batao, kya baat hai?",
+    "Namaste Hiten, main Corry. Sun rahi hoon, batao.",
+    "Hello Hiten, Corry here. Tell me, what's up?",
+    "Are Hiten, main Corry. Kya hua, batao na?",
+    "Hiten, haan, Corry yahin hai. Kaise ho tum?",
+    "Hey Hiten, it's me, Corry. How's it going?",
+    "Sun rahi hoon Hiten, main Corry. Batao.",
+    "Hiten, main Corry aa gayi. Kya kaam hai, batao?",
+    "Kaise ho Hiten? Main Corry, sun rahi hoon.",
+    "Hiten, hi! Corry here, I'm listening.",
+    "Haan ji Hiten, Corry bol rahi hai. Batao.",
+    "Hiten, Corry haazir hai. Kya baat hai?",
+    "Good to hear you, Hiten. It's Corry, go ahead.",
+    "Main Corry hoon Hiten. Batao, kya chahiye?",
+    "Hiten, sab theek? Main Corry, batao na.",
+    "Hi Hiten, Corry speaking. What do you need?",
+    "Are wah Hiten, main Corry. Kaise ho?",
+    "Hiten, main Corry. Tum batao, main sunti hoon.",
+    "Hello Hiten, it's Corry. I'm all ears.",
+    "Haan Hiten, Corry yahin hoon. Kya hua?",
+    "Namaste Hiten, Corry bol rahi hoon. Kaise ho?",
+    "Hey Hiten, Corry here. How can I help?",
 ]
 
 # Language per suggestion (parallel list): Hinglish lines are
@@ -124,9 +193,9 @@ GREETING_SUGGESTIONS = [
 # the streaming sender phoneticises for TTS ("Hi-ten" EN /
 # "हितेन" HI = hi-ten, goodbye.phoneticize_for_tts). Do NOT
 # pre-phoneticise these strings.
-GREETING_LANGS = ["hi","hi","hi","hi","en","hi","en","hi","hi","hi",
-                  "en","hi","hi","hi","hi","en","hi","hi","hi","hi",
-                  "en","hi","hi","hi"]
+GREETING_LANGS = ["hi","en","hi","hi","en","hi","hi","en","hi","hi",
+                  "hi","en","hi","hi","en","hi","hi","en","hi","hi",
+                  "en","hi","hi","en"]
 
 _INCOMPLETE_ENDINGS = {
     "and", "but", "so", "or", "because", "if", "then", "the", "a",
@@ -561,9 +630,17 @@ class RelayBus:
                 except TypeError:
                     self.on_chunk_pcm(block, turn, first, rate)
         if events or complete:
+            # transit_s: agent publish -> runner receipt (chunk
+            # payload sent_ts). Live out-gkd8tm/out-k1cylc this
+            # leg measured ~0.93-0.99s by cross-clock compare
+            # while broker transit VM-side is ~0.14-0.19s;
+            # log it directly so the next call proves where
+            # the ~0.8s sits (broker/runner leg vs clock skew).
             log_timing("reply_chunk", turn=turn,
                        seq=data.get("seq"),
-                       complete=int(complete))
+                       complete=int(complete),
+                       transit_s=(time.time() - data["sent_ts"]
+                                  if data.get("sent_ts") else -1))
             self.reply_event.set()
 
     def chunk_expect_turn(self, turn):
@@ -988,6 +1065,24 @@ def _scale_pcm16(pcm: bytes, gain: float, fade_in_samples: int = 0) -> bytes:
         return samples.tobytes()
 
 
+LEAD_IN_S = 0.12  # silence before first speech chunk
+
+
+def with_lead_in(pcm, sample_rate, lead_s=LEAD_IN_S):
+    """Prepend a short silence lead-in to first speech audio.
+
+    Live greeting WAVs (out-k1cylc/nx4vd9) start speaking ~40ms in
+    with near-peak amplitude in the second 50ms -- no ramp. The
+    RTP stream itself is continuous silence (DTX off), but the
+    phone-side earpiece/VAD/noise-gate still ramps on the first
+    syllable after pickup, eating e.g. the "Hey"/"Haan". 120ms of
+    silence lets that ramp open before speech; cost is 120ms on
+    the first chunk only, not per chunk."""
+    if not pcm or lead_s <= 0:
+        return pcm
+    return b"\x00" * (int(sample_rate * lead_s) * 2) + pcm
+
+
 def serve(call, bus, session, deadline, transcribe, play_pcm,
           play_filler, put_file_fn=put_file, get_file_fn=get_file,
           reply_wait=REPLY_WAIT_SECONDS, transcribe_items=None,
@@ -1016,6 +1111,8 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
     live_signoff: on goodbye, wait for Corry's live closing reply
         (capped at 10s for plain goodbye) instead of playing any
         pre-recorded signoff-*.wav.
+    hold_after: legacy, ignored -- music never auto-starts on a
+        timer (out-k1cylc); only after the interim calm-wait line.
     mode: "hiten" (normal relay + goodbye hang-up) or "screening"
         (stranger; agent runs screening.py, end_call flag closes).
     Returns number of turns answered-or-attempted.
@@ -1094,7 +1191,8 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                            via="mqtt", greeting=1)
                 if flush_playback is not None:
                     flush_playback()
-                play_pcm(wav_to_pcm(wav, sample_rate))
+                play_pcm(with_lead_in(
+                    wav_to_pcm(wav, sample_rate), sample_rate))
             except Exception as exc:  # noqa: BLE001
                 print(f"Live greeting playback failed: "
                       f"{type(exc).__name__}", file=sys.stderr)
@@ -1121,7 +1219,9 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                                    via="github", greeting=1)
                         if flush_playback is not None:
                             flush_playback()
-                        play_pcm(wav_to_pcm(data, sample_rate))
+                        play_pcm(with_lead_in(
+                            wav_to_pcm(data, sample_rate),
+                            sample_rate))
                     except Exception as exc:  # noqa: BLE001
                         print(f"GitHub greeting decode failed: "
                               f"{type(exc).__name__}", file=sys.stderr)
@@ -1226,8 +1326,9 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
         # Immediate STT-start filler only when filler_on_stt=True
         # (screening); Hiten gets at most ONE filler, only on a
         # genuinely long wait (FILLER_AFTER_S=7s, 2026-12-28: at 5s
-        # it fired almost every turn and annoyed him), before hold
-        # music at HOLD_AFTER_S=10.5s.
+        # it fired almost every turn and annoyed him). Hold music
+        # never auto-starts on a timer (out-k1cylc): only after the
+        # agent's live interim calm-wait line.
         if play_filler is not None and filler_on_stt:
             threading.Thread(target=play_filler, daemon=True).start()
         gap = b"\x00" * int(sample_rate * 0.3) * 2  # 0.3s gaps
@@ -1301,22 +1402,33 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
         extra_fillers = 0
         # Filler/ack only when play_filler is enabled.
         next_filler_at = speech_end + FILLER_AFTER_S
-        # Hold state: music ONLY for genuinely long work — no reply
-        # audio started by hold_after (8s) after speech end, never
-        # on a goodbye turn. Agent --hold only extends the wait; it
-        # never starts hold early.
-        hold_at = speech_end + hold_after
+        # Hold state (out-k1cylc 2026-12-28, "music at random
+        # times"): music ONLY after the agent's one live interim
+        # calm-wait line has finished playing -- that line is the
+        # agent declaring a genuine long wait. The old timer
+        # (music at speech_end+10.5s, no line) fired on slow
+        # NORMAL turns (wake+STT+TTS can exceed 10.5s) and also
+        # auto-extended the deadline to 300s. Both removed:
+        # no interim line -> no music, ever, however slow the
+        # turn; agent --hold alone only extends the deadline.
+        # Never on a goodbye turn, never after reply audio.
         hold_stop = threading.Event()
         hold_thread = [None]
         hold_started = [False]
         hold_deadline_extended = [False]
+        music_armed = [False]  # interim line done -> music allowed
         if hasattr(bus, "active_hold_stop"):
             bus.active_hold_stop = hold_stop
 
         def start_hold():
             nonlocal hold_stop
             if hold_started[0] or play_hold is None or mode != "hiten" \
-                    or end_after_reply:
+                    or end_after_reply or not music_armed[0]:
+                return  # no calm-wait line yet -> music forbidden
+            # Re-check at start time (not just loop top): never
+            # start music over/after a reply that just landed.
+            _ch_p, _ch_c, _ = _chunk_status(turn)
+            if _ch_p or _ch_c or turn in getattr(bus, "replies", {}):
                 return
             if hold_stop.is_set():
                 # Interim line set it before music ever started;
@@ -1370,10 +1482,10 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                 log_timing("wait_preempted_by_speech", turn=turn)
                 break
             # Interim calm-wait line done -> music promptly after
-            # it (Hiten's sequence), even before hold_at; and if
-            # music was cut by the interim line arriving, restart
-            # it after the line instead of staying silent (live
-            # out-ppde76: hold_stop via interim chunk, never back).
+            # it (Hiten's sequence: one live line, then music).
+            # This is the ONLY music trigger. If music was cut by
+            # a (second) interim line arriving, restart it after
+            # the line instead of staying silent (out-ppde76).
             _interim_played, _interim_done = (False, None)
             if hasattr(bus, "interim_status"):
                 _interim_played, _interim_done = \
@@ -1387,11 +1499,13 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                     bus.active_hold_stop = hold_stop
                 log_timing("hold_rearm_after_interim", turn=turn)
             # _interim_done here is music-due ts (line audio
-            # finished + gap) from interim_status().
-            _music_due = (time.time() >= hold_at
-                          and not _interim_played) or (
-                _interim_done is not None
-                and time.time() >= _interim_done)
+            # finished + gap) from interim_status(). No timer
+            # path: a slow normal turn (no interim, no --hold
+            # line) stays silent until the reply lands.
+            _music_due = (_interim_done is not None
+                          and time.time() >= _interim_done)
+            if _music_due:
+                music_armed[0] = True
             if not hold_started[0] and play_hold is not None \
                     and mode == "hiten" and not end_after_reply \
                     and not _reply_started and _music_due \
@@ -2056,19 +2170,27 @@ def main():
     # segment STT needs it to resample 48k opus utterances to 16k).
     call_rate = [8000]
 
-    # Domain prompt (2026-12-28 transcription errors live: names
-    # and Sheet/Form terms mangled). Biases decoding toward the
-    # words Hiten actually uses, incl. Roman Hinglish.
-    STT_PROMPT = ("Hiten, Corry, Google Sheet, Google Form, "
-                  "greeting, filler, transcription, clarity, "
-                  "Hinglish, haan, nahi, bolo, samajh, kaam, "
-                  "call, reply, sheet access, form access.")
+    # Roman-Hinglish sentence prompt (see STT_PROMPT_DEFAULT):
+    # keyword-list prompts translated/garbled Hinglish live.
+    STT_PROMPT = os.environ.get("STT_PROMPT", "").strip() \
+        or STT_PROMPT_DEFAULT
+    try:
+        stt_fast_beam = min(5, max(1, int(os.environ.get(
+            "STT_FAST_BEAM", STT_FAST_BEAM_DEFAULT))))
+    except ValueError:
+        stt_fast_beam = STT_FAST_BEAM_DEFAULT
+    log_timing("stt_prompt", chars=len(STT_PROMPT),
+               fast_beam=stt_fast_beam)
 
     def _decode(model, audio, beam=1):
         segments, _info = model.transcribe(
             audio, beam_size=beam, condition_on_previous_text=False,
             language=stt_language, without_timestamps=True,
             temperature=0.0, initial_prompt=STT_PROMPT,
+            # Loop guard: prompt-conditioned decode can repeat a
+            # word forever (bench WER 7.4 loop -> 0.9 with this,
+            # no WER/time cost on normal speech).
+            no_repeat_ngram_size=3,
             no_speech_threshold=0.6)
         parts, logprobs = [], []
         for seg in segments:
@@ -2083,8 +2205,16 @@ def main():
         fast = stt_holder.get("fast")
         text = ""
         if fast is not None:
-            text, conf = _decode(fast, audio)
-            if text and (conf is None or conf >= -0.95):
+            text, conf = _decode(fast, audio, beam=stt_fast_beam)
+            if not stt_needs_rescue(text, conf):
+                if conf is not None and conf < -0.95:
+                    # Accepted low-ish confidence base (would
+                    # have rescued under the old -0.95 gate):
+                    # log so the next live call proves the
+                    # latency saving and hearing quality.
+                    log_timing("stt_base_accepted",
+                               chars=len(text),
+                               conf=round(conf, 2))
                 return text, guess_language(text)
             if not text and len(audio):
                 # Empty base decode on near-silence: rescue tier
@@ -2113,7 +2243,7 @@ def main():
     def transcribe(pcm):
         """Streaming segment decode. Default whisper: fast (base)
         tier first, small rescue only when base returns empty or
-        very low confidence (avg_logprob < -1.2). With
+        very low confidence (avg_logprob < STT_RESCUE_CONF). With
         STT_BACKEND=parakeet, segments decode on Parakeet and any
         failure falls back to whisper (TIMING stt_backend=)."""
         # Wait for STT-ready BEFORE importing numpy: tentative
@@ -2147,9 +2277,14 @@ def main():
                     np.linspace(0, len(audio) - 1, n_out),
                     np.arange(len(audio)), audio).astype(np.float32)
         if len(audio):
+            rms = float(np.sqrt(np.mean(audio ** 2))) or 0.0
+            if rms < STT_SILENCE_RMS:
+                # Near-silence: sentence prompt can echo itself /
+                # rescue hallucinates; publish empty, save decode.
+                log_timing("stt_silence_skip", rms=round(rms, 5))
+                return "", guess_language("")
             # Level-normalize quiet speech toward whisper's sweet
             # spot (cap gain so noise is never blasted).
-            rms = float(np.sqrt(np.mean(audio ** 2))) or 0.0
             if 0.001 < rms < 0.08:
                 audio = np.clip(audio * min(0.08 / rms, 4.0),
                                 -1.0, 1.0).astype(np.float32)
@@ -2291,15 +2426,20 @@ def main():
                 log_timing("reply_playback_start", turn=turn,
                            via="chunk", chunk_rate=rate)
             gen = chunk_turn_gen.get(turn)
-            ok = call.queue_pcm(_resample_pcm(pcm, rate, call.sample_rate),
-                                expected_gen=gen)
+            from opus_media import apply_gain_db
+            ok = call.queue_pcm(
+                apply_gain_db(_resample_pcm(pcm, rate,
+                                            call.sample_rate)),
+                expected_gen=gen)
             if not ok:
                 bus.chunk_interrupted_turn = turn
         bus.on_chunk_pcm = on_chunk_pcm
 
         def queue_pcm(pcm, rate=24000):
             from sip_client import _resample_pcm
-            call.queue_pcm(_resample_pcm(pcm, rate, call.sample_rate))
+            from opus_media import apply_gain_db
+            call.queue_pcm(apply_gain_db(
+                _resample_pcm(pcm, rate, call.sample_rate)))
 
         # Greeting (HARD RULE, Hiten 2026-12-28 14:04 IST):
         # "mujhe kuch bhi pre-recorded nahi chahiye, sirf music jo
@@ -2344,12 +2484,12 @@ def main():
             play_wav_file(last_filler[0], preempt=False)
 
         # No pre-recorded fillers for Hiten, ever (hard rule).
-        # Long waits: silence, then hold MUSIC only (HOLD_AFTER_S).
+        # Long waits: one live calm-wait line, then MUSIC only.
         play_filler = (play_screening_ack if mode == "screening"
                        else None)
 
         # Preload + pre-scale hold music in background so zero CPU/IO
-        # stall occurs at the 8s mark. Only music is pre-recorded (no
+        # stall occurs when music starts. Only music is pre-recorded (no
         # hold voice announcements or check-ins).
         hold_music_cache = {}
         if mode == "hiten":
@@ -2377,8 +2517,8 @@ def main():
         hold_variant = [random.randint(1, 3)]
 
         def play_hold(language, stop_event):
-            """Music-only hold for genuinely long waits (>8s after
-            speech end). No pre-recorded voice announcements or
+            """Music-only hold, started by serve() ONLY after the
+            agent's live interim calm-wait line. No voice announcements or
             check-ins. Smooth 0.4s fade-in at 0.35x volume, paced
             ~0.5s ahead and gated by cancel_event=stop_event so
             replies/barge-in cut it atomically."""
