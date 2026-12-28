@@ -39,20 +39,20 @@ import time
 # ---------------------------------------------------------------- lines
 # Pre-rendered WAVs (screen-*.wav 8kHz, screen48-*.wav 48kHz) are made
 # from exactly these strings; keep text and audio in sync. The name
-# is spelled "Hittin" in spoken lines so TTS says "hit-in"
+# is spelled "Hi-ten" in spoken lines so TTS says "hi-ten" (हितेन)
 # (PRONUNCIATION.md); summaries/chat keep "Hiten". Hindi lines are
 # rendered in Devanagari with हितेन for the pre-rendered WAVs.
 GREETINGS = {
     "en": [
-        "Hi, Corry here, Hittin's assistant. He's busy right now — "
+        "Hi, Corry here, Hi-ten's assistant. He's busy right now — "
         "who's calling, and what's this about?",
-        "Hello, this is Corry, Hittin's assistant. He can't take the "
+        "Hello, this is Corry, Hi-ten's assistant. He can't take the "
         "call right now — may I know who's calling?",
     ],
     "hi": [
-        "Namaste, main Corry hoon, Hittin ki assistant. Woh abhi busy "
+        "Namaste, main Corry hoon, Hi-ten ki assistant. Woh abhi busy "
         "hain — aap kaun bol rahe hain, aur kis baare mein call kiya?",
-        "Hello, Corry bol rahi hoon, Hittin ki assistant. Woh abhi "
+        "Hello, Corry bol rahi hoon, Hi-ten ki assistant. Woh abhi "
         "call nahi le sakte — aapka naam kya hai?",
     ],
 }
@@ -79,7 +79,7 @@ QUESTIONS = {
             "hi": "Aur kis baare mein call kiya aapne?"},
     "urgency": {"en": "Is this urgent, or can it wait for a callback?",
                 "hi": "Ye urgent hai, ya callback par chalega?"},
-    "callback": {"en": "What's the best number and time for Hittin to "
+    "callback": {"en": "What's the best number and time for Hi-ten to "
                        "call you back?",
                  "hi": "Callback ke liye best number aur time kya rahega?"},
 }
@@ -89,44 +89,44 @@ CLOSINGS = {
              "hi": "Dhanyavaad, lekin humein interest nahi hai. "
                    "Please dobara call mat kijiye. Namaste."},
     "delivery_routine": {
-        "en": "Got it — I'll pass this to Hittin right away. Thank you.",
-        "hi": "Theek hai, main Hittin ko abhi bata dungi. Dhanyavaad."},
+        "en": "Got it — I'll pass this to Hi-ten right away. Thank you.",
+        "hi": "Theek hai, main Hi-ten ko abhi bata dungi. Dhanyavaad."},
     "university_admin": {
         "en": "Noted. I can't share account details, but I'll pass "
-              "your message to Hittin and he'll call back. Thank you.",
+              "your message to Hi-ten and he'll call back. Thank you.",
         "hi": "Note kar liya. Account details main share nahi kar "
-              "sakti, lekin message Hittin tak pahuncha dungi aur woh "
+              "sakti, lekin message Hi-ten tak pahuncha dungi aur woh "
               "callback karenge. Dhanyavaad."},
     "friend_family": {
-        "en": "Got it, I'll let Hittin know you called. Thanks!",
-        "hi": "Theek hai, main Hittin ko bata dungi ki aapne call "
+        "en": "Got it, I'll let Hi-ten know you called. Thanks!",
+        "hi": "Theek hai, main Hi-ten ko bata dungi ki aapne call "
               "kiya tha. Dhanyavaad!"},
     "important_urgent": {
-        "en": "Understood — I'm flagging this urgent for Hittin right "
+        "en": "Understood — I'm flagging this urgent for Hi-ten right "
               "now, and he'll call you back as soon as possible.",
-        "hi": "Samajh gayi — main isse urgent flag karke Hittin ko "
+        "hi": "Samajh gayi — main isse urgent flag karke Hi-ten ko "
               "abhi bata rahi hoon, woh jald se jald callback karenge."},
     "unknown": {
-        "en": "Noted, I'll pass your message to Hittin. Thank you.",
-        "hi": "Note kar liya, main Hittin ko message de dungi. "
+        "en": "Noted, I'll pass your message to Hi-ten. Thank you.",
+        "hi": "Note kar liya, main Hi-ten ko message de dungi. "
               "Dhanyavaad."},
 }
 IDENTITY = {
-    "en": "I'm Corry, Hittin's AI assistant — I take his calls when "
+    "en": "I'm Corry, Hi-ten's AI assistant — I take his calls when "
           "he's busy.",
-    "hi": "Main Corry hoon, Hittin ki AI assistant — jab woh busy "
+    "hi": "Main Corry hoon, Hi-ten ki AI assistant — jab woh busy "
           "hote hain to main unki calls attend karti hoon.",
 }
 TRANSPARENCY = {
-    "en": "Yes — this call is transcribed so Hittin gets an accurate "
+    "en": "Yes — this call is transcribed so Hi-ten gets an accurate "
           "summary of your message.",
-    "hi": "Ji haan — ye call transcribe hoti hai taaki Hittin ko aapke "
+    "hi": "Ji haan — ye call transcribe hoti hai taaki Hi-ten ko aapke "
           "message ki sahi summary mil sake.",
 }
 REFUSAL = {
-    "en": "Sorry, I can't share that. I can take a message for Hittin "
+    "en": "Sorry, I can't share that. I can take a message for Hi-ten "
           "instead.",
-    "hi": "Sorry, ye main share nahi kar sakti. Main Hittin ke liye "
+    "hi": "Sorry, ye main share nahi kar sakti. Main Hi-ten ke liye "
           "message le sakti hoon.",
 }
 
