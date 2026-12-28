@@ -215,8 +215,71 @@ def github_fallback(session, turn, collector, found, deadline):
         found.wait(timeout=2)
 
 
+def ensure_warm_sender():
+    """Start warm-sender daemon if absent (detached). Called at
+    watcher start -- while the phone is still ringing -- so the
+    greeting/reply chunk 0 never pays a cold MQTT connect (live
+    out-ppde76: 2123ms connect on greeting send, warm sender was
+    not running)."""
+    import os
+    from stream_reply import WARM_SOCKET
+    if os.environ.get("WARM_SENDER") == "0" or WARM_SOCKET.exists():
+        return False
+    try:
+        subprocess.Popen(
+            [sys.executable,
+             str(Path(__file__).resolve().parent / "stream_reply.py"),
+             "--warm-sender", "--warm-idle-seconds", "3600"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        return True
+    except Exception:  # noqa: BLE001 - direct path still works
+        return False
+
+
+def auto_greet(session, payload, mqtt_holder=None):
+    """Speak the live greeting the instant pickup is signalled,
+    WITHOUT waiting for the agent to wake (live out-ppde76:
+    greeting turn received -> agent send start = 4.3s wake
+    latency, greeting heard 6-7s after pickup; plus 2123ms cold
+    MQTT connect because the warm sender was not running).
+    The line is the runner-rotated unique suggestion; audio is
+    generated live by TTS in Corry's voice at pickup -- nothing
+    pre-recorded. Sent by a DETACHED subprocess so it survives
+    this watcher exiting (greeting surfaces after 0.4s grace and
+    the watcher closes its MQTT socket); the subprocess uses the
+    warm-sender daemon ensure_warm_sender() started while the
+    phone was ringing, so chunk 0 pays no cold connect. The
+    agent is told via auto_greeted=True and must NOT greet again,
+    just start the turn-2 watcher."""
+    line = (payload.get("suggested_line") or "").strip()
+    if not line or payload.get("mode") == "screening":
+        return None
+    lang = payload.get("suggested_language") or "hi"
+    turn = payload.get("turn", 1)
+    agent_timing("auto_greet_start", session, turn)
+    try:
+        log = open(Path(__file__).resolve().parent
+                   / ".auto-greet.log", "ab")
+        subprocess.Popen(
+            [sys.executable,
+             str(Path(__file__).resolve().parent
+                 / "stream_reply.py"),
+             "--session", session, "--turn", str(turn),
+             "--text", line, "--language", lang,
+             "--wav-out", f"reply-{session}-{turn}.wav",
+             "--github"],
+            stdout=log, stderr=log, start_new_session=True,
+            cwd=str(Path(__file__).resolve().parent))
+    except Exception as exc:  # noqa: BLE001 - agent greets instead
+        agent_timing("auto_greet_failed", session, turn,
+                     error=type(exc).__name__)
+        return None
+    return {"spawned": True, "turn": turn}
+
+
 def watch(session, turn, timeout, use_github=True,
-          allow_replay=False):
+          allow_replay=False, auto_greet_enabled=True):
     ensure_key_cache_perms()
     deadline = time.time() + timeout
     found = threading.Event()
@@ -224,6 +287,9 @@ def watch(session, turn, timeout, use_github=True,
     collector = TurnCollector(session, min_turn=turn,
                               allow_replay=allow_replay)
     agent_timing("watcher_start", session, turn)
+    ensure_warm_sender()
+    mqtt_holder = {"mqtt": None}
+    auto_greet_state = {"done": False, "stats": None}
     if use_github:
         threading.Thread(
             target=github_fallback,
@@ -265,6 +331,17 @@ def watch(session, turn, timeout, use_github=True,
         # behind / backlog): greeting supersede, partial annotation
         # and the replay guard live in the contract collector.
         if data.get("turn", 0) >= turn and data.get("text"):
+            if (auto_greet_enabled and turn == 1
+                    and data.get("type") == "greeting"
+                    and not auto_greet_state["done"]):
+                auto_greet_state["done"] = True
+                # Live greeting NOW, in parallel with surfacing to
+                # the agent; agent must not greet again.
+                def _greet(d=dict(data)):
+                    auto_greet_state["stats"] = auto_greet(
+                        session, d, mqtt_holder)
+                threading.Thread(target=_greet, daemon=True).start()
+                data["auto_greeted"] = True
             collector.feed(data)
             payload_out = collector.ready()
             if payload_out is not None and not found.is_set():
@@ -286,6 +363,7 @@ def watch(session, turn, timeout, use_github=True,
                 "mqtt_connect", session, turn,
                 connect_ms=round(
                     (time.time() - connect_started) * 1000))
+            mqtt_holder["mqtt"] = mqtt
             mqtt.subscribe(topic(session, "up"), on_message)
             print(f"watching turn {turn}", file=sys.stderr)
             while not found.is_set() and time.time() < deadline \
@@ -338,6 +416,9 @@ def main():
                         help="long-work signal: extend reply deadline "
                              "(300s cap) only; live calm-wait line "
                              "once, then music at 10.5s (runner)")
+    parser.add_argument("--no-auto-greet", action="store_true",
+                        help="do not auto-send live greeting on "
+                             "pickup (agent greets manually)")
     parser.add_argument("--allow-replay", action="store_true",
                         help="re-surface an already handled turn")
     parser.add_argument("--allow-stale", action="store_true",
@@ -400,7 +481,8 @@ def main():
                           allow_stale=args.allow_stale)
     return watch(args.session, args.turn, args.timeout,
                  use_github=not args.no_github,
-                 allow_replay=args.allow_replay)
+                 allow_replay=args.allow_replay,
+                 auto_greet_enabled=not args.no_auto_greet)
 
 
 if __name__ == "__main__":
