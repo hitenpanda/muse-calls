@@ -146,7 +146,7 @@ class StreamReplySender:
 
     def __init__(self, session, turn, publish_fn,
                  first_chunk_s=FIRST_CHUNK_S, chunk_s=CHUNK_S,
-                 end_call=False, before_publish=None):
+                 end_call=False, before_publish=None, interim=False):
         self.session = session
         self.turn = turn
         self.publish_fn = publish_fn
@@ -154,6 +154,7 @@ class StreamReplySender:
         # before_publish(seq) -> False aborts before that chunk
         # (stale-reply guard re-check); raising also aborts.
         self.before_publish = before_publish
+        self.interim = interim  # live calm-wait line, not the reply
         self.first_chunk_bytes = int(first_chunk_s * BYTES_PER_S_OUT)
         self.chunk_bytes = int(chunk_s * BYTES_PER_S_OUT)
 
@@ -182,6 +183,8 @@ class StreamReplySender:
                 "sent_ts": time.time()}
             if self.end_call:
                 payload["end_call"] = True
+            if self.interim:
+                payload["interim"] = True
             self.publish_fn(chunk_topic(self.session), payload)
             if first_chunk_at is None:
                 first_chunk_at = time.monotonic() - started
@@ -255,7 +258,7 @@ def send_streaming_reply(session, turn, text, language="en",
                          wav_out=None, use_github=False,
                          use_mqtt=True, end_call=False,
                          allow_stale=False, mqtt_conn=None,
-                         try_warm=True):
+                         try_warm=True, interim=False):
     """Full agent-side send. Returns stats dict. The name is
     phoneticised for TTS here (Hittin / हितेन) so no caller can
     forget; chat text elsewhere keeps "Hiten".
@@ -294,7 +297,7 @@ def send_streaming_reply(session, turn, text, language="en",
     if use_mqtt and mqtt_conn is None and try_warm:
         warm = _try_warm_sender(session, turn, text, language,
                                 wav_out, use_github, end_call,
-                                allow_stale)
+                                allow_stale, interim=interim)
         if warm is not None:
             return warm
     agent_timing("reply_send_start", session, turn,
@@ -358,7 +361,7 @@ def send_streaming_reply(session, turn, text, language="en",
                   f"bytes={len(payload['pcm_b64'])}", file=sys.stderr)
     sender = StreamReplySender(session, turn, publish_fn,
                                end_call=end_call,
-                               before_publish=_guard)
+                               before_publish=_guard, interim=interim)
     agent_timing("tts_start", session, turn)
     try:
         pcm24, stats = sender.run(tts_stream_iter(text, language))
@@ -420,7 +423,7 @@ WARM_SOCKET = Path(__file__).resolve().parent / ".warm-sender.sock"
 
 
 def _try_warm_sender(session, turn, text, language, wav_out,
-                     use_github, end_call, allow_stale):
+                     use_github, end_call, allow_stale, interim=False):
     """Delegate to the warm-sender daemon if its socket answers.
     Returns stats dict, or None to fall back to direct send. Only
     pre-send failures fall back; once the daemon accepts, its
@@ -433,7 +436,7 @@ def _try_warm_sender(session, turn, text, language, wav_out,
     request = {"session": session, "turn": turn, "text": text,
                "language": language, "wav_out": wav_out,
                "use_github": use_github, "end_call": end_call,
-               "allow_stale": allow_stale}
+               "allow_stale": allow_stale, "interim": interim}
     try:
         with _socket.socket(_socket.AF_UNIX,
                             _socket.SOCK_STREAM) as sock:
@@ -535,7 +538,8 @@ def run_warm_sender(idle_seconds=1800):
                         use_github=req.get("use_github", False),
                         end_call=req.get("end_call", False),
                         allow_stale=req.get("allow_stale", False),
-                        mqtt_conn=mqtt, try_warm=False)
+                        mqtt_conn=mqtt, try_warm=False,
+                        interim=req.get("interim", False))
                 except Exception as exc:  # noqa: BLE001
                     stats = {"chunks": 0, "error": type(exc).__name__}
                     mqtt = None  # force reconnect next request
@@ -577,6 +581,8 @@ class ChunkReceiver:
         self.final_seq = None
         self.played_any = False
         self.complete = False
+        self.interim_played = False
+        self._interim_active = False
         self.rate = RATE_OUT     # PCM rate of current turn's chunks
 
     def expect_turn(self, turn):
@@ -587,6 +593,8 @@ class ChunkReceiver:
             self.final_seq = None
             self.played_any = False
             self.complete = False
+            self.interim_played = False
+            self._interim_active = False
 
     def feed(self, payload):
         turn = payload.get("turn")
@@ -596,6 +604,19 @@ class ChunkReceiver:
             self.expect_turn(turn)
         elif turn < self.turn:
             return []  # stale
+        interim = bool(payload.get("interim"))
+        if interim and not self._interim_active:
+            # Live calm-wait line (Hiten 2026-12-28): plays, but is
+            # NOT the reply. Separate seq space; real reply follows.
+            self._interim_active = True
+            self.next_seq = 0
+            self.buffered = {}
+            self.final_seq = None
+        elif not interim and self._interim_active:
+            self._interim_active = False
+            self.next_seq = 0
+            self.buffered = {}
+            self.final_seq = None
         seq = payload.get("seq", 0)
         if not isinstance(seq, int) or seq < 0 or seq > 10000:
             return []
@@ -620,9 +641,13 @@ class ChunkReceiver:
             block = self.buffered.pop(self.next_seq)
             if block:
                 out.append(block)
-                self.played_any = True
+                if interim:
+                    self.interim_played = True
+                else:
+                    self.played_any = True
             if self.final_seq is not None \
-                    and self.next_seq == self.final_seq:
+                    and self.next_seq == self.final_seq \
+                    and not interim:
                 self.complete = True
             self.next_seq += 1
         return out
@@ -656,6 +681,9 @@ def main():
                         help="dry run: print chunks, publish nothing")
     parser.add_argument("--end-call", action="store_true",
                         help="hang up after this reply plays")
+    parser.add_argument("--interim", action="store_true",
+                        help="live calm-wait line before hold music; "
+                             "does not complete the turn")
     parser.add_argument("--allow-stale", action="store_true",
                         help="send even if a newer turn arrived")
     parser.add_argument("--warm-sender", action="store_true",
@@ -670,7 +698,7 @@ def main():
         args.session, args.turn, args.text, language=args.language,
         wav_out=args.wav_out, use_github=args.github,
         use_mqtt=not args.no_mqtt, end_call=args.end_call,
-        allow_stale=args.allow_stale)
+        allow_stale=args.allow_stale, interim=args.interim)
     print(json.dumps(stats))
     return 3 if stats.get("stale_aborted") else 0
 
