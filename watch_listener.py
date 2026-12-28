@@ -59,7 +59,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mqtt_relay import MqttRelay, topic  # noqa: E402
+from mqtt_relay import MqttRelay, topic, unique_client_id  # noqa: E402
 from watcher_contract import (  # noqa: E402
     TurnCollector, agent_timing, ensure_key_cache_perms)
 
@@ -128,6 +128,7 @@ class Watcher:
         self.ended = threading.Event()
         self.payload = None
         self.mqtt = None
+        self.client_id = unique_client_id("corry-agent", session)
         self.last_connect_attempt = 0.0
 
     def feed(self, payload):
@@ -182,7 +183,7 @@ class Watcher:
             # at the broker across drops (retained messages do NOT
             # reach late subscribers on this broker — SPEED.md §2).
             self.mqtt = MqttRelay(
-                client_id=f"corry-agent-{session}",
+                client_id=self.client_id,
                 clean_session=False).connect()
             self.mqtt.subscribe(
                 topic(session, "up"),
