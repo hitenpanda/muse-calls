@@ -9,8 +9,8 @@ Standard library only, no third-party code. Supports:
   - STUN binding to learn the public RTP address behind NAT
 
 Config comes from a JSON file (keep it chmod 600):
-  {"username": "corryforhiten", "password": "...", "domain": "sip.linphone.org",
-   "target": "hitenpanda", "display_name": "Corry", "transport": "tls"}
+  {"username": "corry", "password": "...", "domain": "sip.linphone.org",
+   "target": "peer", "display_name": "Corry", "transport": "tls"}
 
 Usage:
   sip_client.py --config config.json register-test
