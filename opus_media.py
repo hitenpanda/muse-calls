@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opus media plane for Corry's Linphone SIP relay calls.
+"""Opus media plane for Linphone SIP relay calls.
 
 NEW FILE (overnight workstream A). Nothing in relay.py / converse.py /
 sip_client.py imports this yet; see INTEGRATION-OPUS.md for the exact
@@ -27,7 +27,7 @@ Media parameters (RFC 7587 / RFC 6716):
   - Encoder: APPLICATION_VOIP, 64kbps VBR, complexity 10, in-band FEC
     on with packet_loss_perc=10, DTX OFF (32k/c5/fec10 -> 48k/c8/fec15
     2026-12-28 after clarity drops; -> 64k/c10/fec10 later that day
-    when Hiten disliked the voice on out-k1cylc: bandwidth is not the
+    when the voice was disliked on out-k1cylc: bandwidth is not the
     constraint, and fec15 diverts more of the budget from the main
     stream to redundancy than the observed loss needs).
     DTX off justification: our sender emits a frame every 20ms for the
@@ -374,7 +374,7 @@ class JitterBuffer:
             # doing so races playout ahead of the sender and every
             # real packet after that is dropped as "late" forever
             # (live 2026-12-28 out-xb47m7: received=11760 late=11706
-            # decoded=54, Hiten's speech never reached VAD/STT).
+            # decoded=54, owner speech never reached VAD/STT).
             # Return None; _playout simply waits for the next packet.
             self.stats["starved_ticks"] += 1
             return None
@@ -458,7 +458,7 @@ def audio_media_lines(port, opus_pt=DEFAULT_OPUS_PT, include_opus=True,
 
 
 def build_sdp(username, ip, port, opus_pt=DEFAULT_OPUS_PT,
-              include_opus=None, chosen=None, session_name="Corry call"):
+              include_opus=None, chosen=None, session_name="Muse call"):
     """Full SDP body. include_opus=None -> OPUS_AVAILABLE (graceful
     degradation: no libopus, no opus in the offer, call still works)."""
     if include_opus is None:
