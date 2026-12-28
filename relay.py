@@ -74,9 +74,17 @@ REPLY_WAIT_SECONDS = 30
 # so tests can assert them; do not drift back without live proof.
 FILLER_AFTER_S = 7.0    # one filler only on a genuinely long wait
 HOLD_AFTER_S = 10.5     # hold music only after that, never earlier
-RESUME_GRACE_S = 0.35    # after endpoint, wait this long for him to
-                        # resume before publishing the turn (only
-                        # extended while VAD says he is speaking)
+RESUME_GRACE_S = 0.40    # after endpoint, wait this long for him to
+                        # resume before publishing when completeness
+                        # is UNKNOWN (no partial/tentative text yet).
+                        # SILENCE_END 0.60 + 0.40 = 1.0s pause
+                        # tolerance (was 0.75+0.35=1.1s); incomplete
+                        # partials still stretch far beyond this.
+RESUME_GRACE_COMPLETE_S = 0.15  # partial already sounds complete:
+                        # publish fast (total tolerance 0.75s; if
+                        # he adds more, stale-guard aborts the reply)
+RESUME_GRACE_INCOMPLETE_S = 2.2  # partial ends mid-thought:
+                        # stretch so a thinking pause is not cut
 # HARD RULE (Hiten 2026-12-28 14:04 IST): NOTHING pre-recorded on
 # his calls except hold music on long wait. Greeting is spoken
 # LIVE by Corry (live TTS turn), unique every call; no filler
@@ -112,6 +120,10 @@ GREETING_SUGGESTIONS = [
 
 # Language per suggestion (parallel list): Hinglish lines are
 # spoken with Hindi TTS, English lines with English TTS.
+# Suggestions keep the normal spelling "Hiten" (agent/chat text);
+# the streaming sender phoneticises for TTS ("Hi-ten" EN /
+# "हितेन" HI = hi-ten, goodbye.phoneticize_for_tts). Do NOT
+# pre-phoneticise these strings.
 GREETING_LANGS = ["hi","hi","hi","hi","en","hi","en","hi","hi","hi",
                   "en","hi","hi","hi","hi","en","hi","hi","hi","hi",
                   "en","hi","hi","hi"]
@@ -357,6 +369,16 @@ class RelayBus:
             self.chunks = None
         self.chunk_turn_played = None
         self.chunk_interrupted_turn = None
+        # Warm-dial requests (ring-gap fix 2026-12-28): the agent
+        # asks the already-registered 24/7 listener to dial OUT
+        # over this bus's `down` topic instead of dispatching a
+        # fresh runner (~49s dispatch->ringing measured live
+        # out-nx4vd9; warm path is MQTT + INVITE, ~2-3s). Requests
+        # queue here; the listen loop polls and consumes them.
+        # Minimal RelayBus surface: this queue + publish_dial_ack.
+        self.dial_requests = []      # validated request dicts
+        self._dial_seen = set()      # request_ids (dedupe copies)
+        self.dial_event = threading.Event()
         self.next_turn_hint = 1
         self.on_chunk_pcm = None     # fn(pcm, turn, first, rate)
         self.active_hold_stop = None
@@ -427,6 +449,9 @@ class RelayBus:
             if data is None:
                 print("MQTT reply dropped (undecryptable/plaintext)",
                       file=sys.stderr)
+                return
+            if data.get("type") == "dial_request":
+                self._on_dial_request(data)
                 return
             turn = data.get("turn")
             if not isinstance(turn, int) or not 0 <= turn <= 10000:
@@ -598,6 +623,92 @@ class RelayBus:
                              "sent_ts": time.time()},
                       second_copy=False)
 
+    # --- Warm dial (listener dials out on agent request) --------
+    # Payload (encrypted+HMAC via _decode, like replies; plaintext
+    # is dropped when a key is loaded, so a stranger on the public
+    # broker cannot make the listener call anyone):
+    #   {"type": "dial_request", "request_id": str,
+    #    "session": "out-xxxxxx", "greeting_url": "" | private-repo
+    #    path | https URL, "max_seconds": int,
+    #    "sent_ts": epoch, "expires_ts": epoch}
+    # Expiry is load-bearing: dial_fast.py falls back to a fresh
+    # workflow dispatch if no ack lands in ~8s, so a request the
+    # listener only reaches later (e.g. queued during an inbound
+    # call) must be dropped, never dialled as a second call.
+    def _on_dial_request(self, data):
+        import re
+        now = time.time()
+        request_id = data.get("request_id")
+        session = data.get("session")
+        greeting_url = data.get("greeting_url") or ""
+        if not isinstance(request_id, str) or not re.fullmatch(
+                r"[A-Za-z0-9_-]{4,64}", request_id):
+            return
+        if not isinstance(session, str) or not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9_-]{3,40}", session):
+            return
+        if session == self.session:
+            return  # outbound session must be its own topics/files
+        if not isinstance(greeting_url, str) \
+                or len(greeting_url) > 300 \
+                or ".." in greeting_url \
+                or (greeting_url and not (
+                    greeting_url.startswith("relay/")
+                    or greeting_url.startswith("https://"))):
+            return
+        try:
+            sent_ts = float(data.get("sent_ts") or 0)
+            expires_ts = float(data.get("expires_ts") or 0)
+            max_seconds = int(data.get("max_seconds") or 900)
+        except (TypeError, ValueError):
+            return
+        if not (0 < expires_ts - sent_ts <= 60) \
+                or expires_ts < now or sent_ts > now + 30:
+            log_timing("dial_request_dropped", reason="expired")
+            return
+        with self._lock:
+            if request_id in self._dial_seen:
+                return  # dial_fast republishes once; dial once
+            self._dial_seen.add(request_id)
+            self.dial_requests.append({
+                "request_id": request_id, "session": session,
+                "greeting_url": greeting_url,
+                "max_seconds": max(60, min(2700, max_seconds)),
+                "sent_ts": sent_ts, "expires_ts": expires_ts,
+                "received_ts": now})
+        log_timing("dial_request_received",
+                   queue=len(self.dial_requests),
+                   custom_greeting=int(bool(greeting_url)))
+        self.dial_event.set()
+
+    def take_dial_request(self):
+        """Next unexpired dial request, or None. Expired queued
+        requests are dropped here too (see expiry note above)."""
+        now = time.time()
+        with self._lock:
+            while self.dial_requests:
+                req = self.dial_requests.pop(0)
+                if req["expires_ts"] >= now:
+                    if not self.dial_requests:
+                        self.dial_event.clear()
+                    return req
+                log_timing("dial_request_dropped", reason="stale_queue")
+            self.dial_event.clear()
+        return None
+
+    def publish_dial_ack(self, req, status):
+        """Ack on the LISTENER session's `up` topic (dial_fast.py
+        subscribes there; the outbound session's own status stream
+        starts with set_status(session, "calling")). Sent only
+        when dialling actually starts, never on mere receipt, so
+        no-ack still means the fallback dispatch is safe."""
+        self._publish("up", {"type": "dial_ack",
+                             "request_id": req["request_id"],
+                             "session": req["session"],
+                             "status": status,
+                             "sent_ts": time.time()},
+                      second_copy=False)
+
     def take_reply(self, turn):
         """(found, wav_bytes_or_None_for_ping); prunes stale turns."""
         with self._lock:
@@ -758,21 +869,27 @@ def dial_out(client, cfg, session):
 
 def collect_combined(call, first, deadline, grace_seconds=6.0,
                      max_collect_seconds=75.0, partial_text_fn=None,
-                     resume_grace_s=RESUME_GRACE_S):
+                     resume_grace_s=RESUME_GRACE_S,
+                     complete_grace_s=RESUME_GRACE_COMPLETE_S,
+                     incomplete_grace_s=RESUME_GRACE_INCOMPLETE_S):
     """Combine first utterance with everything already queued, plus
     keep waiting while he is mid-sentence again (VAD active), so an
     endpoint split recombines into ONE turn instead of answering a
     partial sentence. The wait-while-speaking cap is at least 4s
     (audit B4); segment STT runs behind it meanwhile.
 
-    2026-12-28 (mid-sentence interruption): after the endpoint
-    fires there is now a short resume grace (RESUME_GRACE_S) during
-    which resumed speech (VAD or a queued utterance) extends the
-    turn instead of becoming a second turn Corry talks over. If
-    the partial transcript ends mid-thought ("...and", "...but"),
-    the grace stretches (up to grace_seconds) until he resumes or
-    it expires. A complete-sounding sentence still publishes after
-    only the short grace, so replies stay fast."""
+    2026-12-28 (mid-sentence interruption + reply pause): after
+    the endpoint fires there is a resume grace during which
+    resumed speech (VAD or a queued utterance) extends the turn
+    instead of becoming a second turn Corry talks over. Adaptive
+    (polled every loop, partials land during the grace): partial
+    ends mid-thought ("...and", "...but") -> stretch to
+    incomplete_grace_s so a thinking pause is not cut; partial
+    sounds complete -> shrink to complete_grace_s and publish
+    fast; no partial yet (short utterance, STT still running) ->
+    resume_grace_s. STT decode runs behind the grace meanwhile
+    (tentative decode starts even earlier, in converse VAD), so
+    grace is rarely the critical path unless STT is fast."""
     items = [first]
     started = time.time()
     deadline = min(deadline, started + max_collect_seconds)
@@ -789,19 +906,24 @@ def collect_combined(call, first, deadline, grace_seconds=6.0,
         if speaking and time.time() < hard_cap:
             time.sleep(0.03)
             continue
+        if partial_text_fn is not None:
+            # Adaptive grace, re-polled: the partial for this turn
+            # may land (or update) during the grace window.
+            try:
+                partial = (partial_text_fn() or "").strip()
+            except Exception:  # noqa: BLE001
+                partial, partial_text_fn = "", None
+            if partial:
+                if sentence_looks_incomplete(partial):
+                    grace_deadline = min(
+                        hard_cap,
+                        max(grace_deadline,
+                            started + incomplete_grace_s))
+                else:
+                    grace_deadline = min(
+                        grace_deadline,
+                        started + complete_grace_s)
         if time.time() < grace_deadline and not call.ended.is_set():
-            # Incomplete-sounding partial: stretch the grace once,
-            # capped, so a thinking pause mid-sentence is not cut.
-            if partial_text_fn is not None:
-                try:
-                    if sentence_looks_incomplete(partial_text_fn()):
-                        grace_deadline = min(
-                            hard_cap,
-                            max(grace_deadline,
-                                started + 2.2))
-                        partial_text_fn = None  # stretch only once
-                except Exception:  # noqa: BLE001
-                    partial_text_fn = None
             time.sleep(0.03)
             continue
         break
@@ -1436,7 +1558,25 @@ class SegmentStt:
         self._partial_state = {"last_publish": 0.0, "turn": None}
         self.partials_published = []  # (ts, turn, chars) for tests/logs
         self._latest_partial = ""
+        self._latest_partial_ts = 0.0
+        self._tentative = {}  # speech_at -> (future, pcm_len)
         self._deque = deque
+
+    def on_tentative(self, pcm, speech_at, speech_end):
+        """Tentative decode started at 0.30s silence (converse
+        TENTATIVE_SILENCE), before the endpoint confirms. Reused
+        by on_segment only if the final PCM is byte-length
+        identical (no resumed speech); otherwise discarded and
+        the full segment decodes normally -- resumed speech is
+        never answered from a stale tentative transcript."""
+        future = self._pool.submit(self._transcribe, pcm)
+        with self._lock:
+            self._tentative[speech_at] = (future, len(pcm),
+                                          time.time())
+            # Bound memory: tentative entries for utterances that
+            # never emitted (echo/min-speech) expire by count.
+            while len(self._tentative) > 8:
+                self._tentative.pop(next(iter(self._tentative)))
 
     def on_segment(self, pcm, speech_at, speech_end):
         bus, mode, caller_uri = self._bus_getter()
@@ -1460,7 +1600,13 @@ class SegmentStt:
         elif pending <= 2 and self._degraded:
             self._degraded = False
             log_timing("stt_degraded_off", pending=pending)
-        future = self._pool.submit(self._transcribe, pcm)
+        with self._lock:
+            tentative = self._tentative.pop(speech_at, None)
+        if tentative is not None and tentative[1] == len(pcm):
+            future = tentative[0]  # decode already running/done
+            log_timing("stt_tentative_reused", bytes=len(pcm))
+        else:
+            future = self._pool.submit(self._transcribe, pcm)
         with self._lock:
             self._futures[seg_id] = future
         future.add_done_callback(
@@ -1506,6 +1652,7 @@ class SegmentStt:
             if not joined:
                 return
             self._latest_partial = joined
+            self._latest_partial_ts = now
             self._partial_state["last_publish"] = now
             self._partial_seq += 1
             partial_seq = self._partial_seq
@@ -1523,9 +1670,30 @@ class SegmentStt:
             "speech_end_ts": speech_end, "publish_ts": now})
 
     def latest_partial_text(self):
-        """Most recent partial transcript (endpoint completeness)."""
+        """Partial transcript for the CURRENT turn (endpoint
+        completeness). Stale partials (previous turn, >6s old, or
+        already consumed by join) return "" so collect_combined
+        uses the unknown-completeness grace instead of shrinking/
+        stretching on last turn's ending."""
         with self._lock:
-            return self._latest_partial
+            if self._latest_partial and \
+                    time.time() - self._latest_partial_ts <= 6.0:
+                return self._latest_partial
+            # Short utterance: no segment partial exists, but the
+            # tentative decode may already be done -- its text
+            # tells collect_combined whether the sentence sounds
+            # complete, so grace can shrink instead of binding.
+            for future, _n, ts in reversed(
+                    list(self._tentative.values())):
+                if time.time() - ts > 6.0 or not future.done():
+                    continue
+                try:
+                    text, _lang = future.result()
+                except Exception:  # noqa: BLE001
+                    continue
+                if text and text.strip():
+                    return text.strip()
+            return ""
 
     def join(self, items):
         """Join segment results for a combined turn."""
@@ -1559,6 +1727,9 @@ class SegmentStt:
             if speech_end - speech_at > longest:
                 longest = speech_end - speech_at
                 language = lang
+        with self._lock:
+            self._latest_partial = ""  # consumed; next turn fresh
+            self._latest_partial_ts = 0.0
         return _join_segments(texts), language
 
 
@@ -1660,6 +1831,20 @@ def main():
                max_s=args.max_seconds)
 
     def load_stt():
+        # Ring-gap trim: the workflow backgrounds `pip install`
+        # (faster-whisper/numpy/sherpa are only needed here, never
+        # before INVITE -- relay/converse/sip imports are stdlib +
+        # optional ctypes) and touches RELAY_PIP_SENTINEL when done.
+        # Wait for it in THIS thread so ringing/answering never
+        # waits on pip; first utterance joins this thread anyway.
+        sentinel = os.environ.get("RELAY_PIP_SENTINEL", "")
+        if sentinel:
+            deadline = time.time() + 180
+            while not os.path.exists(sentinel) \
+                    and time.time() < deadline:
+                time.sleep(0.25)
+            log_timing("pip_sentinel",
+                       ready=int(os.path.exists(sentinel)))
         try:
             from faster_whisper import WhisperModel
             started = time.time()
@@ -1820,6 +2005,16 @@ def main():
             text, conf = _decode(fast, audio)
             if text and (conf is None or conf >= -0.95):
                 return text, guess_language(text)
+            if not text and len(audio):
+                # Empty base decode on near-silence: rescue tier
+                # only hallucinates ("you", STT-BENCH) and adds
+                # ~1s+ tail latency. Real quiet speech is well
+                # above this RMS floor and still gets rescued.
+                import numpy as _np
+                if float(_np.sqrt(_np.mean(
+                        _np.square(audio)))) < 0.006:
+                    log_timing("stt_empty_quiet_skip_rescue")
+                    return "", guess_language("")
             log_timing("stt_rescue_small", chars=len(text),
                        conf=round(conf, 2) if conf is not None else -9)
         # Rescue tier: small model, wider beam (accuracy over the
@@ -1907,9 +2102,12 @@ def main():
                 return path
         return path
 
-    def fetch_custom_greeting():
-        """Custom greeting WAV bytes for trigger calls, or None."""
-        source = (args.greeting_url or "").strip()
+    def fetch_custom_greeting(source=None):
+        """Custom greeting WAV bytes for trigger calls, or None.
+        `source` overrides --greeting-url (warm-dial requests carry
+        their own greeting path; validated in _on_dial_request)."""
+        source = (args.greeting_url if source is None
+                  else source or "").strip()
         if not source:
             return None
         try:
@@ -1931,7 +2129,7 @@ def main():
 
     def run_call(call, session, bus, mode="hiten", caller_uri="",
                  greeting_variant=0, custom_greeting=None,
-                 call_direction="inbound"):
+                 call_direction="inbound", max_seconds=None):
         """Greeting + turn loop for one connected call."""
         active.update(call=call, bus=bus, session=session, mode=mode,
                       caller_uri=caller_uri)
@@ -1946,6 +2144,7 @@ def main():
         threading.Thread(target=watch_ended, daemon=True).start()
         set_status(session, "in-call", bus)
         call.on_utterance = on_segment
+        call.on_tentative = segment_stt.on_tentative
 
         chunk_turn_gen = {}
 
@@ -2140,7 +2339,7 @@ def main():
         started = time.time()
         try:
             turns = serve(call, bus, session,
-                          started + args.max_seconds,
+                          started + (max_seconds or args.max_seconds),
                           transcribe, call.send_pcm, play_filler,
                           transcribe_items=transcribe_items,
                           flush_playback=call.flush_playback,
@@ -2171,17 +2370,39 @@ def main():
             active.update(call=None, bus=None)
         return turns, round(time.time() - started, 1)
 
-    if args.mode == "call":
-        session = base_session
+    def do_outbound(session, greeting_source=None, max_seconds=None,
+                    ack_bus=None, ack_req=None):
+        """Dial Hiten and serve the outbound call on `session`.
+
+        Shared by mode=call (fresh runner, fallback route) and the
+        warm listener (dial_request over MQTT, ring-gap fix).
+        Returns (answered, turns, duration, reason, sip_code).
+        When ack_bus/ack_req are given, the dial ack is published
+        on the listener bus just before the first INVITE, so
+        dial_fast.py knows the warm route took it and must not
+        fall back to a second dispatch."""
         bus = RelayBus(session, key=key_holder.get("key"))
         bus.start()
-        custom_greeting = fetch_custom_greeting()
+        active.update(bus=bus, session=session)
+        # Ack FIRST: from here the warm route owns the call, so
+        # dial_fast.py must not fall back even if the greeting
+        # fetch below is slow.
+        if ack_bus is not None and ack_req is not None:
+            ack_bus.publish_dial_ack(ack_req, "ringing")
+            log_timing("dial_ack_sent",
+                       request_age_s=time.time() - ack_req["sent_ts"])
+        # Custom greeting fetch (private-repo path / https): one
+        # GitHub GET (~0.3s), must be ready at pickup; only when
+        # a greeting was actually requested.
+        custom_greeting = fetch_custom_greeting(greeting_source) \
+            if greeting_source else None
         # 486 Busy = he is already in a call. Retry for ~1 min so
         # the call rings when he frees up. 603 Decline never retries.
         attempts = 0
         while True:
             attempts += 1
             set_status(session, "calling", bus)
+            log_timing("invite_start", attempt=attempts)
             call, code = dial_out(client, cfg, session)
             if call is not None:
                 break
@@ -2196,19 +2417,22 @@ def main():
             set_status(session, reason, bus)
             flush_status()
             bus.close()
-            print(json.dumps({"answered": False, "reason": reason,
-                              "sip_status": code,
-                              "attempts": attempts}))
-            return 2
+            return False, 0, 0, reason, code
         turns, duration = run_call(
             call, session, bus, custom_greeting=custom_greeting,
-            call_direction="outbound")
+            call_direction="outbound", max_seconds=max_seconds)
         flush_status()
         bus.close()
-        print(json.dumps({"answered": True, "turns": turns,
-                          "duration": duration,
-                          "codec": call.codec}))
-        return 0
+        return True, turns, duration, "answered", 200
+
+    if args.mode == "call":
+        answered, turns, duration, reason, code = do_outbound(
+            base_session,
+            greeting_source=(args.greeting_url or None))
+        print(json.dumps({"answered": answered, "reason": reason,
+                          "sip_status": code, "turns": turns,
+                          "duration": duration}))
+        return 0 if answered else 2
 
     # Listen mode: serve call after call until the wait window
     # expires. Each call gets its own sub-session, announced like
@@ -2218,11 +2442,24 @@ def main():
     window_deadline = time.time() + args.wait_seconds
     call_number = 0
     total_turns = 0
-    while time.time() < window_deadline:
+    # Dial requests that arrived during an inbound call queue on
+    # that call's bus; carry them to the next listen iteration
+    # (expiry in take_dial_request drops the ones dial_fast.py
+    # already fell back from, so they can never double-dial).
+    pending_dial = []
+    while time.time() < window_deadline or pending_dial:
         call_number += 1
         session = base_session if call_number == 1 \
             else f"{base_session}-{call_number}"
         bus = RelayBus(session, key=key_holder.get("key"))
+        if pending_dial:
+            with bus._lock:
+                for req in pending_dial:
+                    if req["request_id"] not in bus._dial_seen:
+                        bus._dial_seen.add(req["request_id"])
+                        bus.dial_requests.append(req)
+            bus.dial_event.set()
+            pending_dial = []
         bus.start()
         active.update(bus=bus, session=session)
         set_status(session, "listening", bus)
@@ -2237,26 +2474,65 @@ def main():
                       f"{session}\n{int(time.time())}".encode(),
                       "relay current session"), daemon=True).start()
         invite = None
+        dial_req = None
+        sip_dead = False
         pending = getattr(client, "_pending_invites", [])
         if pending:
             invite = pending.pop(0)
-        while invite is None and time.time() < window_deadline:
+        # Poll (0.25s) instead of one blocking receive so a warm
+        # dial_request on MQTT is acted on within ~0.25s while
+        # this runner is already registered + STT-warm: phone
+        # rings ~2-3s after the agent asks, vs ~49s for a fresh
+        # dispatch (measured out-nx4vd9 / out-ppde76).
+        while invite is None and dial_req is None:
+            dial_req = bus.take_dial_request()
+            if dial_req is not None:
+                break
+            if time.time() >= window_deadline:
+                break
             try:
-                msg = client.receive(
-                    timeout=max(1, window_deadline - time.time()))
+                msg = client.receive(timeout=0.25)
             except ConnectionClosed:
                 print("SIP connection closed while listening",
                       file=sys.stderr)
-                msg = None
+                sip_dead = True
                 break
             if msg is None:
-                break
+                continue
             log_sip(msg)
             if msg.start_line.startswith("INVITE "):
                 invite = msg
                 break
             if msg.start_line.startswith("OPTIONS "):
                 client.respond(msg, 200, "OK")
+        if dial_req is not None and not sip_dead:
+            # Warm outbound: ack + INVITE from this registered
+            # runner on the requested session, then back to
+            # listening (fresh REGISTER + new announced session).
+            # A dial starting near/past the window deadline runs
+            # to completion; the successor window covers inbound.
+            log_timing("warm_dial_start",
+                       custom_greeting=int(
+                           bool(dial_req["greeting_url"])))
+            answered, turns, duration, reason, code = do_outbound(
+                dial_req["session"],
+                greeting_source=dial_req["greeting_url"] or None,
+                max_seconds=dial_req["max_seconds"],
+                ack_bus=bus, ack_req=dial_req)
+            total_turns += turns
+            print(f"warm outbound done: answered={answered} "
+                  f"reason={reason} turns={turns} "
+                  f"duration={duration}s; back to listening",
+                  file=sys.stderr, flush=True)
+            with bus._lock:
+                pending_dial = list(bus.dial_requests)
+            bus.close()
+            try:
+                client.register()
+            except Exception as exc:  # noqa: BLE001
+                print(f"re-REGISTER after warm dial failed: "
+                      f"{type(exc).__name__}", file=sys.stderr)
+            continue
         if invite is None:
             set_status(session, "ended", bus)
             flush_status()
@@ -2280,6 +2556,8 @@ def main():
             client.respond(invite, 488, "Not Acceptable Here")
             print("Rejected INVITE: no supported codec/media",
                   file=sys.stderr)
+            with bus._lock:
+                pending_dial = list(bus.dial_requests)
             bus.close()
             continue
         try:
@@ -2289,6 +2567,8 @@ def main():
             print(f"Call setup failed: {type(exc).__name__}",
                   file=sys.stderr)
             client.respond(invite, 500, "Server Internal Error")
+            with bus._lock:
+                pending_dial = list(bus.dial_requests)
             bus.close()
             continue
         media_ip, media_port = call.media_address()
@@ -2330,6 +2610,8 @@ def main():
             call_direction="inbound")
         total_turns += turns
         flush_status()
+        with bus._lock:
+            pending_dial = list(bus.dial_requests)
         bus.close()
         print(f"inbound call {call_number} done: turns={turns} "
               f"duration={duration}s; back to listening",
