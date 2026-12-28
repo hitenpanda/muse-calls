@@ -42,7 +42,6 @@ import urllib.request
 import uuid
 
 import mqtt_crypto
-from envutil import env_float, env_int, env_str
 import stt_backend
 from converse import (OPUS_AVAILABLE, aec_status,
                       Call, CallLanguagePinner, build_sdp, choose_codec,
@@ -81,12 +80,12 @@ REPLY_WAIT_SECONDS = 30
 # 0..3.0s from speech_end: target reply window (no filler, no music).
 # >=3.0s: emit filler_needed ONCE per turn so the agent speaks one
 #   unique live-TTS filler (never prerecorded, never repeated).
-# >=8.0s: fade in hold music ONLY then (never right after an
-#   --interim line: live 2026-12-28 music played on 4-6s replies),
-#   never over an active line,
+# >=8.0s: fade in hold music (or promptly after an agent-sent
+#   --interim calm-wait line finishes), never over an active line,
 #   never on goodbye turns, cut atomically by reply or barge-in.
-FILLER_AFTER_S = env_float("CALL_FILLER_AFTER_S", 3.0)
-HOLD_MUSIC_AFTER_S = env_float("CALL_HOLD_MUSIC_AFTER_S", 8.0)
+FILLER_AFTER_S = float(os.environ.get("CALL_FILLER_AFTER_S", "3.0"))
+HOLD_MUSIC_AFTER_S = float(
+    os.environ.get("CALL_HOLD_MUSIC_AFTER_S", "8.0"))
 HOLD_AFTER_S = HOLD_MUSIC_AFTER_S  # back-compat alias
 RESUME_GRACE_S = 0.45    # after endpoint, wait this long for the
                         # speaker to resume before publishing when
@@ -193,7 +192,7 @@ def resolve_stt_prompt(env_prompt=None, env_mode=None):
                 else env_prompt).strip()
     if explicit:
         return explicit
-    mode = (env_str("STT_PROMPT_MODE", "off") if env_mode is None
+    mode = (os.environ.get("STT_PROMPT_MODE", "off") if env_mode is None
             else env_mode).strip().lower()
     return STT_PROMPT_DEFAULT if mode == "sentence" else ""
 
@@ -203,7 +202,7 @@ def resolve_stt_language(raw_lang=None, allow_slow_hi=None):
     Default 'en' (proven fast Roman Hinglish). 'auto' is allowed for
     benchmarked auto-detection. 'hi' falls back to 'en' unless
     STT_ALLOW_SLOW_HI=1 (live benchmark: forced 'hi' was ~10x slower)."""
-    lang = (env_str("STT_LANGUAGE", "en") if raw_lang is None
+    lang = (os.environ.get("STT_LANGUAGE", "en") if raw_lang is None
             else raw_lang).strip().lower() or "en"
     allow_hi = (os.environ.get("STT_ALLOW_SLOW_HI", "") == "1"
                 if allow_slow_hi is None else bool(allow_slow_hi))
@@ -1662,15 +1661,15 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
         # - 0..3.0s: silent reply window (zero fillers, zero music).
         # - >=3.0s: emit filler_needed ONCE so the agent speaks one
         #   unique live-TTS filler (--interim); never prerecorded.
-        # - >=8.0s: start hold music ONLY if still waiting that long
-        #   since speech_end. Interim finishing never arms music.
-        #   Never over an active interim line, never on
+        # - >=8.0s: start hold music automatically if still waiting
+        #   (or earlier right after an agent-sent --interim line
+        #   finishes). Never over an active interim line, never on
         #   goodbye turns, never after reply audio started.
         hold_stop = threading.Event()
         hold_thread = [None]
         hold_started = [False]
         hold_deadline_extended = [False]
-        music_armed = [False]  # only the >=8.0s timer arms music
+        music_armed = [False]  # 8.0s timer or interim done -> allowed
         if hasattr(bus, "active_hold_stop"):
             bus.active_hold_stop = hold_stop
 
@@ -1774,9 +1773,12 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
             # agent-sent --interim calm-wait line finishes, or
             # (b) at >=HOLD_MUSIC_AFTER_S (8.0s) if still waiting
             # with no reply and no interim line mid-playback.
-            _music_due = (
+            _interim_music_due = (_interim_done is not None
+                                  and time.time() >= _interim_done)
+            _timer_music_due = (
                 _elapsed_since_speech >= HOLD_MUSIC_AFTER_S
                 and not (_interim_played and _interim_done is None))
+            _music_due = _interim_music_due or _timer_music_due
             if _music_due:
                 music_armed[0] = True
             if not hold_started[0] and play_hold is not None \
@@ -1784,7 +1786,9 @@ def serve(call, bus, session, deadline, transcribe, play_pcm,
                     and not _reply_started and _music_due \
                     and not (_interim_played
                              and _interim_done is None):
-                start_hold(trigger="timer_8s")
+                start_hold(trigger=("interim_done"
+                                    if _interim_music_due
+                                    else "timer_8s"))
                 if not hold_deadline_extended[0]:
                     hold_deadline_extended[0] = True
                     reply_deadline = min(deadline, max(reply_deadline,
@@ -2000,7 +2004,7 @@ class SegmentStt:
         # grace; reused only on exact PCM match in join().
         final_future = (self._pool.submit(self._final_transcribe, pcm)
                         if self._final_transcribe is not None
-                        and env_str("STT_FINAL", "whole-small")
+                        and os.environ.get("STT_FINAL", "whole-small")
                         != "segments" else None)
         with self._lock:
             self._tentative[speech_at] = (future, len(pcm),
@@ -2189,7 +2193,7 @@ class SegmentStt:
             self._latest_partial_ts = 0.0
         joined = _join_segments(texts)
         if (self._final_transcribe is None
-                or env_str("STT_FINAL", "whole-small")
+                or os.environ.get("STT_FINAL", "whole-small")
                 == "segments" or not items):
             return joined, language
         # Whole-turn final: concat item PCMs, stripping the 0.4s
@@ -2205,8 +2209,9 @@ class SegmentStt:
         turn_pcm = b"".join(parts)
         started = time.time()
         try:
-            final_budget_s = env_float("STT_FINAL_BUDGET_S", 1.2)
-        except Exception:
+            final_budget_s = float(
+                os.environ.get("STT_FINAL_BUDGET_S", "1.2"))
+        except ValueError:
             final_budget_s = 1.2
         try:
             speculative = None
@@ -2340,7 +2345,7 @@ def main():
     # without_timestamps, temperature=0 (tested identical output).
     stt_holder = {}
     stt_ready = threading.Event()  # set when ANY whisper tier usable
-    stt_model_name = env_str("STT_MODEL", "small")
+    stt_model_name = os.environ.get("STT_MODEL", "small")
     stt_language, lang_fb = resolve_stt_language()
     if lang_fb:
         log_timing("stt_language_fallback", requested="hi", used="en")
@@ -2356,7 +2361,7 @@ def main():
                 stderr=subprocess.DEVNULL, text=True, timeout=3).strip()
         except Exception:  # noqa: BLE001 - best-effort log metadata
             runner_commit = "unknown"
-    stt_final_mode = env_str("STT_FINAL", "whole-small")
+    stt_final_mode = os.environ.get("STT_FINAL", "whole-small")
     log_timing("config", stt_model=stt_model_name,
                stt_backend=stt_backend_name,
                stt_language=(stt_language or "auto"),
@@ -2414,7 +2419,7 @@ def main():
             # rescue loads after. Previously small loaded first
             # and transcribe() joined the whole thread, so a cold
             # fallback runner had no STT for the first turns.
-            fast_name = env_str("STT_FAST_MODEL", "base")
+            fast_name = os.environ.get("STT_FAST_MODEL", "base")
             if fast_name != stt_model_name:
                 try:
                     stt_holder["fast"] = WhisperModel(
@@ -2567,8 +2572,8 @@ def main():
     # STT_PROMPT=... or STT_PROMPT_MODE=sentence for A/B benchmarks.
     STT_PROMPT = resolve_stt_prompt()
     try:
-        stt_fast_beam = min(5, max(1, env_int(
-            "STT_FAST_BEAM", STT_FAST_BEAM_DEFAULT)))
+        stt_fast_beam = min(5, max(1, int(os.environ.get(
+            "STT_FAST_BEAM", STT_FAST_BEAM_DEFAULT))))
     except ValueError:
         stt_fast_beam = STT_FAST_BEAM_DEFAULT
     log_timing("stt_prompt", chars=len(STT_PROMPT),
@@ -3163,7 +3168,7 @@ def main():
         bus.runner_commit = runner_commit
         if os.environ.get("CHAIN_ID"):
             try:
-                _nw = env_float("CHAIN_NEXT_WAKE", 0)
+                _nw = float(os.environ.get("CHAIN_NEXT_WAKE") or 0)
             except ValueError:
                 _nw = 0
             bus.chain_info = {
