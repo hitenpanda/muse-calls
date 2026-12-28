@@ -79,7 +79,8 @@ In your fork: Settings → Secrets and variables → Actions.
 | `SIP_PASSWORD` | Agent account's SIP password |
 | `SIP_TARGET` | Owner SIP URI the agent rings, e.g. `sip:<owner>@sip.linphone.org` |
 | `MQTT_KEY_HEX` | Your generated 32-byte hex key from step 3 |
-| `SIP_ALLOWLIST` | Owner SIP URI(s) allowed inbound without screening, comma-separated |
+| `SIP_ALLOWLIST` | Owner SIP URI(s) allowed inbound without screening, comma-separated (optional if `SIP_TARGET` is your URI — used as fallback) |
+| `PRIVATE_TOKEN` | PAT for your private fallback repo (migration step 1; see below) |
 
 **Variables** (non-sensitive configuration):
 
@@ -87,7 +88,11 @@ In your fork: Settings → Secrets and variables → Actions.
 |---|---|
 | `OWNER_NAME` | How the agent addresses you |
 | `AGENT_NAME` | Your agent's own name (it never uses a substitute persona) |
-| `MQTT_NAMESPACE` | Your unguessable topic prefix from step 3 |
+| `MQTT_NAMESPACE` | Your unguessable topic prefix from step 3 (must match agent side exactly) |
+| `OWNER_TTS_NAME` / `OWNER_TTS_NAME_HI` | Spelling TTS pronounces correctly, if different from `OWNER_NAME` (EN / Hindi TTS) |
+| `PRIVATE_REPO` | `you/your-private-repo` for transcript/status fallback + heartbeat (migration step 1) |
+| `MQTT_REQUIRE_KEY` | `1` = fail closed if MQTT key missing (no plaintext degrade) |
+| `STT_FINAL` | `whole-small` (default, whole-turn small final) or `segments` (revert to joined-segment finals) |
 | `MQTT_BROKER` | Broker host (default: public EMQX) |
 | `STT_BACKEND` / `STT_MODEL` / `STT_LANGUAGE` | Speech-to-text choice (default faster-whisper; see SYSTEM-PROMPT.md for the language trade-offs) |
 | `LISTENER_CHAIN` | `on` to keep the 24/7 listener self-perpetuating |
@@ -201,3 +206,16 @@ listening; mic-focus/noise test; greeting instant at pickup).
   prosody, loudness spread, codec fallback to G.711, or warm vs cold
   runners running different code versions. Pin language per call,
   normalise loudness, log the codec and runner commit every call.
+
+
+## Migration step 1 (current state, 2026-12-28)
+
+`MQTT_KEY_HEX` (secret/env) is read **first** on runner and agent;
+the legacy private-repo key file (`relay/mqtt-key.txt`) is only a
+fallback. The private repo (`PRIVATE_REPO` var + `PRIVATE_TOKEN`
+secret) still provides transcript/reply/status file fallback,
+session announce, listener heartbeat/kill-switch, and greeting
+rotation state. If the private pair is unconfigured, the GitHub
+fallback disables itself (MQTT only) — it never writes transcripts
+to the public repo. Do not delete the private repo until retained
+encrypted MQTT announce/heartbeat replaces it (next step).
