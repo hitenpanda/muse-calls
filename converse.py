@@ -200,7 +200,9 @@ class Call:
     """
 
     FRAME = 320          # 20ms of 8kHz mono s16 (instance attr on opus)
-    SILENCE_END = 0.4    # s of silence that ends an utterance
+    SILENCE_END = 0.75   # s silence ends utterance (2026-12-28 live:
+    # 0.4 split sentences mid-thought -> Corry interrupted him;
+    # collect_combined adds a short resume-grace on top)
     MIN_SPEECH = 0.25    # s of speech for a valid utterance ("haan")
 
     def __init__(self, client, remote_ip, remote_port, codec,
@@ -287,8 +289,9 @@ class Call:
         self.FRAME = 1920 if codec == "opus" else 320
         self._encoder = OpusEncoder() if codec == "opus" else None
         self._decoder = OpusDecoder() if codec == "opus" else None
-        self._jitter = (JitterBuffer(self._decoder, depth_frames=4)
-                        if codec == "opus" else None)  # 80ms window
+        self._jitter = (JitterBuffer(self._decoder, depth_frames=6)
+                        if codec == "opus" else None)  # 120ms window:
+        # clarity (fewer late drops/PLC) over 40ms extra latency
         self._packetizer = RtpPacketizer(
             payload_type=payload_type, ssrc=self.ssrc,
             seq=old_packetizer.seq if old_packetizer else self.seq,
