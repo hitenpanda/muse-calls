@@ -1,0 +1,23 @@
+# Runtime / private state -- NEVER publish (see SETUP.md)
+.mqtt-key-cache
+.watcher-state.json*
+.warm-sender.*
+.auto-greet.log
+briefing-items.json
+briefing-today.*
+reply-out-*.wav
+reply-live-*.wav
+reply-am-*.wav
+reply-*.wav
+sheet-alert-*.wav
+goodnight-*.mp3
+calls/
+relay/
+*-repo.zip
+__pycache__/
+config.json
+result.json
+voice-samples-final/
+.env
+*.key
+conversation.jsonl
