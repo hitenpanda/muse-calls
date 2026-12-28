@@ -51,13 +51,12 @@ import threading
 import time
 import wave
 from pathlib import Path
-from envutil import env_float, env_str
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_CORPUS = HERE / "stt_bench_corpus"
-MODEL_CACHE = Path(env_str(
-    "STT_BENCH_CACHE", str(HERE / ".stt-bench" / "models")))
-SEGMENT_S = env_float("BENCH_SEGMENT_S", 2.5)
+MODEL_CACHE = Path(os.environ.get(
+    "STT_BENCH_CACHE", HERE / ".stt-bench" / "models"))
+SEGMENT_S = float(os.environ.get("BENCH_SEGMENT_S", "2.5"))
 # production SegmentStt cap (converse.py VAD); env override for variants
 OVERLAP_S = 0.4          # production segment overlap
 VAD_ENDPOINT_S = 0.4     # production SILENCE_END
@@ -128,7 +127,7 @@ def generate_corpus(corpus_dir):
     (runner fallback -- different voice, numbers not comparable)."""
     import numpy as np
     corpus_dir.mkdir(parents=True, exist_ok=True)
-    tts = env_str("TTS_CMD", "/opt/hatch/bin/tts")
+    tts = os.environ.get("TTS_CMD", "/opt/hatch/bin/tts")
     manifest = []
     for item in CORPUS:
         out = corpus_dir / f"{item['id']}.wav"
