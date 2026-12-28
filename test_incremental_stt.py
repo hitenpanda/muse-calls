@@ -39,11 +39,11 @@ def check(name, condition, detail=""):
 
 
 class FakeSip:
-    aor = "sip:corryforhiten@sip.linphone.org"
+    aor = "sip:corry@sip.linphone.org"
     from_tag = "t"
     local_ip = "127.0.0.1"
     domain = "sip.linphone.org"
-    username = "corryforhiten"
+    username = "corry"
     registered_at = None
     registered_expires = None
     cseq = 1
