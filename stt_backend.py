@@ -10,12 +10,12 @@ first partial is segment-bound (~2.7s, same class as whisper) and
 VM numbers were slightly below base. So it is integrated OPT-IN
 only: STT_BACKEND=parakeet enables it, default stays whisper, and
 any load/decode failure falls back to whisper with a TIMING log.
-Default does not change until accuracy is proven on Hiten's real
+Default does not change until accuracy is proven on real
 voice (bench corpus is synthetic TTS only).
 
 Licences: Parakeet weights CC-BY-4.0 (NVIDIA, attribution),
 sherpa-onnx Apache-2.0. Model: sherpa-onnx-nemo-parakeet-tdt-0.6b-v3
--int8 (488MB tarball, cached under ~/.cache/corry-stt on the runner).
+-int8 (488MB tarball, cached under ~/.cache/muse-calls-stt on the runner).
 No Hindi in Parakeet v3 (25 European languages); Hinglish works
 phonetically in Roman, same trick as forced-en whisper.
 """
@@ -30,7 +30,7 @@ MODEL_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/"
              ".tar.bz2")
 MODEL_DIRNAME = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
 CACHE_DIR = Path(os.environ.get(
-    "STT_MODEL_CACHE", Path.home() / ".cache" / "corry-stt"))
+    "STT_MODEL_CACHE", Path.home() / ".cache" / "muse-calls-stt"))
 
 
 def select_backend(env=None):
