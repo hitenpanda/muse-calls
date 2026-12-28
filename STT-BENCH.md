@@ -91,7 +91,46 @@ decode takes 3.0s (medium) / 14.0s (long) on the VM, so a
 whole-redecode final cannot meet <1s except for short items.
 Parakeet whole decode silently drops most of medium/long audio.
 
-## Decision: NO SWAP (bars not met by any candidate)
+## Runner results (GitHub Actions, 4 vCPU AMD EPYC, 16GB, run 52236685180)
+
+Non-calling `stt-bench.yml` job, same synthetic corpus, success.
+Load times include first-run model download (cache cold);
+RTP pacer decode max gap 20.1–23.9ms for every engine (no media
+contention problem on runner, unlike the contended VM).
+
+| engine | dl MB | peak RSS MB | mean WER seg | mean WER whole | kw /45 | final mean/max s | 1st partial mean s |
+|---|---|---|---|---|---|---|---|
+| whisper-base | 148 | 487 | 0.805 | 0.877 | 16 | 1.14/1.16 | 3.25 |
+| whisper-small | 486 | 963 | 0.800 | 0.915 | 15 | 2.89/2.97 | 4.98 |
+| whisper-base+small-rescue (production) | 634 | 1012 | 0.794 | 0.877 | 17 | 2.23/3.42 | 3.20 |
+| sherpa-zipformer-en-int8 | 73 | 231 | 0.808 | 0.808 | 9 | 0.55/0.58 | 1.15 |
+| moonshine-tiny-quantized | 28 | 483 | 1.678 | 0.878 | 10 | 0.50/0.56 | 2.62 |
+| moonshine-base-quantized | 63 | 611 | 1.114 | 0.767 | 14 | 0.53/0.56 | 2.77 |
+| parakeet-tdt-0.6b-v3-int8 | 488 | 1582 | 0.777 | 0.654 | 15 | 0.56/0.64 | 2.71 |
+
+Runner truths: whisper-base final 1.11–1.16s (just over the <1s
+bar); production rescue spikes final to 3.37–3.42s whenever it
+fires (short/silence/long) — rescue is the latency poison, and it
+hallucinates `"you"` on silence/noise on both VM and runner.
+Parakeet final 0.48–0.64s with WER/keywords at base tier on
+runner. Sherpa latency best-in-class, keywords half of base.
+VM→runner scaling: segment compute ~2.5–3x faster; accuracy
+rankings mostly held (parakeet WER flipped from slightly-worse
+VM to slightly-better runner — small corpus, treat as ~parity).
+
+## Decision: NO DEFAULT SWAP; Parakeet integrated OPT-IN
+
+Integration bars (final <1s, accuracy >= base, Roman) are met by
+Parakeet **on the runner**, so it is integrated behind the seam:
+`stt_backend.py` + `STT_BACKEND=parakeet` env switch in relay.py
+(default `whisper`, repo variable `STT_BACKEND` in call.yml),
+whisper fallback on any load/decode failure logged
+`TIMING stt_backend=whisper_fallback`, SegmentStt invariants
+untouched. Default does NOT change: VM accuracy was slightly
+below base, G.711 medium returned empty, first partial stays
+~2.7s (segment floor), and synthetic TTS ≠ Hiten's voice. Flip
+the repo variable to `parakeet` for one controlled live A/B;
+flip back instantly if transcripts look worse.
 
 - **Sherpa zipformer streaming** is the only engine meeting both
   latency bars (final 0.52–0.58s, first partial 0.8–1.9s) and is
@@ -134,22 +173,16 @@ has fixed encoder cost per segment.
    Apache-2.0). Final latency unchanged. Partial text will be
    garbled Hinglish — usable as "he is speaking about X" signal,
    not as transcript.
-3. **Parakeet final + whisper fallback:** final ~0.8s VM
-   (runner faster), accuracy slightly below base, +488MB,
-   +1.54GB RSS, CC-BY attribution. A speed-for-accuracy trade
-   Hiten should choose knowingly, ideally after hearing both on
-   his real voice (synthetic TTS ≠ his voice — see unproven).
+3. **Parakeet A/B (integrated, opt-in):** set repo variable
+   `STT_BACKEND=parakeet` for one controlled call, compare
+   transcripts + `speech_end_to_stt_done_s` logs, keep or revert.
+   Final 0.48–0.64s runner, accuracy ~base on synthetic corpus,
+   +488MB download (cached), +1.58GB RSS, CC-BY attribution.
+   Yes/no: run the A/B on his real voice?
 4. **Paid/cloud STT** (e.g. Sarvam/Deepgram-class Hindi streaming):
    excluded by task rules (no cloud/paid STT); listed only so the
    trade is explicit. Would need his yes + per-minute cost +
    privacy decision (caller audio leaves the runner).
-
-## Runner results
-
-(Pending first `.github/workflows/stt-bench.yml` run — non-calling
-job, synthetic corpus only. VM→runner scaling uncertainty: VM is
-1.5-CPU quota contended by other workers; runner is 4 vCPU.
-Latency ratios, not absolutes, are what transfer.)
 
 ## Unproven
 
