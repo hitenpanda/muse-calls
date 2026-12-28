@@ -38,6 +38,12 @@ except Exception:  # noqa: BLE001 - opus_media missing: G.711 only
     JitterBuffer = OpusDecoder = OpusEncoder = RtpPacketizer = None
     build_sdp = choose_codec = parse_rtp = parse_sdp_audio = None
 
+try:
+    from aec import AEC_AVAILABLE, AEC_ENGINE, AecProcessor, FarEndRing
+except Exception:  # noqa: BLE001 - AEC missing: legacy RMS gate
+    AEC_AVAILABLE, AEC_ENGINE = False, None
+    AecProcessor = FarEndRing = None
+
 SYSTEM = (
     "You are Corry, Hiten's personal AI assistant, talking to him on a "
     "phone call. Be warm, sharp and natural, in your own voice as Corry. "
@@ -258,6 +264,13 @@ class Call:
         self._pending_reg = None   # our in-flight REGISTER refresh
         self._reg_ids = None       # (call_id, from_tag, cseq) for REGISTER
         self._collections = collections
+        # AEC (Part 2B): far-end reference ring fed by _sender tap;
+        # processor runs in _vad.  None -> legacy RMS barge-in gate.
+        self._far_ring = FarEndRing() if AEC_AVAILABLE else None
+        self._aec = AecProcessor() if AEC_AVAILABLE else None
+        if self._aec is not None and not self._aec.available:
+            self._aec = None
+            self._far_ring = None
         self.set_codec(codec, self.payload_type)
 
     def set_codec(self, codec, payload_type):
@@ -283,6 +296,9 @@ class Call:
                        else self.timestamp),
             ts_increment=960 if codec == "opus" else 160)
         self._was_silence = True
+        if getattr(self, "_aec", None) is not None:
+            self._aec.reset()
+            self._far_ring.clear()
         self._rtp_seq = None
         self._rtp_source = None
 
@@ -867,6 +883,17 @@ class Call:
             else:
                 self.speaking.clear()
                 self._idle.set()
+            if self._aec is not None:
+                # Far-end reference tap: exact PCM put on the wire,
+                # timestamped, for AEC delay estimation/cancellation.
+                try:
+                    # Scheduled tick time, not wake time: clean 20ms
+                    # grid for AEC alignment despite thread jitter.
+                    self._far_ring.push(
+                        next_tick + (time.time() - time.monotonic()),
+                        chunk, self.sample_rate)
+                except Exception:  # noqa: BLE001 - tap must not stall RTP
+                    pass
             try:
                 if self.codec == "opus":
                     payload = self._encoder.encode(chunk)
@@ -907,22 +934,133 @@ class Call:
         buffer_frames = 0     # wall-clock breaks under backlog
         trailing_silence_frames = 0
         noise_floor = 120.0
-        loud_run = []  # packets while speaking, for barge-in
+        loud_run = []  # packets while speaking, for barge-in (legacy)
+        # AEC barge-in candidate: weighted evidence score over recent
+        # frames.  Echo-only residual spikes are sparse; real
+        # double-talk evidence is dense.  Candidate packets are kept
+        # so the interrupting onset is not lost.
+        cand_packets = []
+        cand_score = 0.0
+        cand_conf_frames = 0
+        far_active_frames = 0
+        cand_window = self._collections.deque(maxlen=15)
+        conf_frames = 0       # voiced-confidence frames in utterance
+        echo_contaminated = False
+
+        def effective_min_speech():
+            # MIN_SPEECH 0.20 only on post-AEC VAD confidence: a short
+            # "haan" (0.24s) with strong pitch periodicity and no echo
+            # contamination survives; noise bursts keep the 0.25 bar.
+            if continuation:
+                return 0.05
+            if (self._aec is not None and not echo_contaminated
+                    and voiced_frames >= 10
+                    and conf_frames >= 0.6 * max(voiced_frames, 1)):
+                return 0.20
+            return None
+
         while not self.stop.is_set():
             try:
                 packet_ts, packet = self._packets.get(timeout=0.2)
             except self._queue_mod.Empty:
                 packet, packet_ts = None, 0.0
             now = time.time()
-            if packet_ts and packet_ts < self._speaking_until + 0.25:  # +echo tail
-                # Our voice is playing: only sustained loud speech is
-                # barge-in; the rest is echo and is dropped.
+            stats = None
+            if packet is not None and self._aec is not None:
+                try:
+                    packet, stats = self._aec.process(
+                        packet, self.sample_rate,
+                        packet_ts or now, self._far_ring)
+                except Exception as exc:  # noqa: BLE001
+                    if os.environ.get("AEC_DEBUG"):
+                        print(f"AEC_ERROR {exc!r}", file=sys.stderr)
+                    stats = None
+            far_playing = bool(packet_ts
+                               and packet_ts < self._speaking_until + 0.25)
+            if stats is not None and stats.far_active:
+                far_active_frames += 1
+            elif stats is not None:
+                far_active_frames = 0
+            if stats is not None and stats.far_active and speech_at is None:
+                # AEC path while Corry's voice (or its echo tail) is
+                # in the near end: only unexplained, voiced residual
+                # energy counts as Hiten speaking.  Echo is dropped
+                # here however loud; quiet speech over echo scores.
+                threshold = max(280.0, min(noise_floor * 2.5, 420.0))
+                evidence = ((stats.near_rms > 3000
+                             and stats.resid_rms > 2000)
+                            or (not stats.echo_explained
+                            and stats.near_rms > 300
+                            and not (stats.corr > 0.45
+                                     and stats.unexplained_rms
+                                     > 0.75 * stats.near_rms)
+                            and stats.unexplained_rms > threshold
+                            and (stats.voiced_conf > 0.3
+                                 or stats.unexplained_rms > 900)))
+                cand_window.append(bool(evidence))
+                if evidence:
+                    cand_packets.append(packet)
+                    cand_score += min(
+                        1.0, (stats.unexplained_rms - 180.0) / 220.0)
+                    if stats.voiced_conf > 0.45:
+                        cand_conf_frames += 1
+                else:
+                    cand_score = max(0.0, cand_score
+                                     - (1.0 if stats.echo_explained
+                                        else 0.45))
+                    if cand_score == 0.0:
+                        cand_packets = []
+                        cand_conf_frames = 0
+                    elif cand_packets:
+                        cand_packets.append(packet)
+                if (cand_score >= 8.0 and len(cand_packets) >= 6
+                        and sum(cand_window) >= 8
+                        and (self._aec._delay_valid
+                             or far_active_frames >= 18)
+                        and ((far_active_frames >= 50
+                              and stats.delay_age > 0.8)
+                             or stats.corr < 0.3
+                             or stats.echo_age > 0.4
+                             or (stats.unexplained_rms > 1200
+                                 and stats.near_rms > 2500))):
+                    # Barge-in (or speech in echo tail): seed the
+                    # utterance with the candidate onset, then cut
+                    # playback.  _trigger_interrupt clears speaking
+                    # state so following frames flow normally.
+                    buffer = bytearray(b"".join(
+                        list(pre_roll)[-10:] + cand_packets))
+                    buffer_frames = min(10, len(pre_roll)) + len(cand_packets)
+                    voiced_frames = len(cand_packets)
+                    conf_frames = cand_conf_frames
+                    trailing_silence_frames = 0
+                    speech_at = now - 0.02 * len(cand_packets)
+                    last_voice = now
+                    echo_contaminated = True
+                    cand_packets, cand_score, cand_conf_frames = [], 0.0, 0
+                    self.vad_speaking.set()
+                    if os.environ.get("AEC_DEBUG"):
+                        print(f"AEC_TRIGGER far_frames={far_active_frames} "
+                              f"score={cand_score:.1f} corr={stats.corr:.2f} "
+                              f"unexp={stats.unexplained_rms:.0f} "
+                              f"near={stats.near_rms:.0f} "
+                              f"age={stats.echo_age:.2f}", file=sys.stderr)
+                    if far_playing or self.speaking.is_set():
+                        self._trigger_interrupt()
+                else:
+                    pre_roll.append(packet)
+                continue
+            if far_playing and stats is None:
+                # Legacy fallback (aec_available=0): our voice is
+                # playing; only sustained loud speech is barge-in,
+                # the rest is assumed echo and dropped.
                 if packet is not None and rms(packet) > 900:
                     loud_run.append(packet)
                     if len(loud_run) >= 15:  # ~0.3s
                         buffer = bytearray(b"".join(loud_run))
                         buffer_frames = len(loud_run)
                         voiced_frames = len(loud_run)
+                        conf_frames = 0
+                        echo_contaminated = True
                         trailing_silence_frames = 0
                         speech_at = now - 0.3
                         last_voice = now
@@ -933,35 +1071,54 @@ class Call:
                     loud_run = []
                 continue
             loud_run = []
+            cand_packets, cand_score, cand_conf_frames = [], 0.0, 0
             if packet is None:
                 # No packets arriving: still endpoint on wall-clock.
                 if speech_at and last_voice \
                         and now - last_voice > self.SILENCE_END:
                     self._emit(buffer, speech_at, last_voice,
                                voiced_frames, buffer_frames,
-                               min_speech=0.05 if continuation else None,
+                               min_speech=effective_min_speech(),
                                trailing_silence_frames=trailing_silence_frames)
                     buffer, speech_at, last_voice = bytearray(), None, None
                     voiced_frames = buffer_frames = trailing_silence_frames = 0
+                    conf_frames = 0
+                    echo_contaminated = False
                     continuation = False
                     self.vad_speaking.clear()
                 continue
-            level = rms(packet)
+            # Level: post-AEC unexplained energy while far-end echo
+            # may be present, else residual RMS (= near when bypassed).
+            if stats is not None and stats.far_active:
+                level = stats.unexplained_rms
+                if stats.corr > 0.6:
+                    echo_contaminated = True
+            else:
+                level = rms(packet)
             # Threshold capped: steady noise must not poison the
-            # floor until quiet speech is dropped (audit B2 interim;
-            # proper AEC/VAD is the real fix).
+            # floor until quiet speech is dropped (audit B2).
             threshold = max(350.0, min(noise_floor * 3, 450.0))
             if level > threshold:
                 if speech_at is None:
                     buffer = bytearray(b"".join(pre_roll))
                     buffer_frames = len(pre_roll)
                     voiced_frames = 0
+                    conf_frames = 0
+                    echo_contaminated = bool(
+                        stats is not None and stats.far_active
+                        and stats.corr > 0.6)
                     trailing_silence_frames = 0
                     speech_at = now
                     self.vad_speaking.set()
+                    if far_playing:
+                        # Speech onset during (quiet) playback with
+                        # no echo explanation: barge-in.
+                        self._trigger_interrupt()
                 buffer.extend(packet)
                 buffer_frames += 1
                 voiced_frames += 1
+                if stats is not None and stats.voiced_conf > 0.45:
+                    conf_frames += 1
                 trailing_silence_frames = 0
                 last_voice = now
             elif speech_at is not None:
@@ -971,16 +1128,19 @@ class Call:
                 if now - last_voice > self.SILENCE_END:
                     self._emit(buffer, speech_at, last_voice,
                                voiced_frames, buffer_frames,
-                               min_speech=0.05 if continuation else None,
+                               min_speech=effective_min_speech(),
                                trailing_silence_frames=trailing_silence_frames)
                     buffer, speech_at, last_voice = bytearray(), None, None
                     voiced_frames = buffer_frames = trailing_silence_frames = 0
+                    conf_frames = 0
+                    echo_contaminated = False
                     continuation = False
                     self.vad_speaking.clear()
                 # else: still in utterance; vad_speaking stays set so
                 # collect_combined can wait for a resumed segment.
             else:
-                noise_floor = 0.98 * noise_floor + 0.02 * level
+                if stats is None or not stats.far_active:
+                    noise_floor = 0.98 * noise_floor + 0.02 * level
                 pre_roll.append(packet)
             if speech_at and voiced_frames >= 125:
                 # 2.5s streaming segment cap (2026-12-28 on-the-go
@@ -1001,10 +1161,12 @@ class Call:
                 buffer = bytearray(overlap)
                 buffer_frames = len(overlap) // self.FRAME
                 voiced_frames = 0
+                conf_frames = 0
                 trailing_silence_frames = 0
                 continuation = True
                 speech_at = now - 0.4
                 last_voice = now
+
 
     def _emit(self, buffer, speech_at, last_voice,
               voiced_frames=None, buffer_frames=None, min_speech=None,
@@ -1421,7 +1583,9 @@ def outbound(client, cfg, args, log):
             call.remote = (parsed["ip"], parsed["port"])
             call.set_codec(*choice)
             print(f"TIMING codec codec={choice[0]} pt={choice[1]} "
-                  f"rate={call.sample_rate}", file=sys.stderr)
+                  f"rate={call.sample_rate} "
+                  f"aec_available={int(AEC_AVAILABLE)} "
+                  f"aec_engine={AEC_ENGINE or 'none'}", file=sys.stderr)
             seconds, refresher = parse_session_expires(
                 msg.header("session-expires"))
             call.set_dialog(target, to_tag, sdp,
