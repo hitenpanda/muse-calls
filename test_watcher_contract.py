@@ -34,21 +34,21 @@ def check(name, cond, detail=""):
 
 def greeting(turn=1):
     return {"turn": turn, "type": "greeting",
-            "text": "[CALL_CONNECTED] Greet Hiten briefly in your "
+            "text": "[CALL_CONNECTED] Greet Owner briefly in your "
                     "own voice.",
-            "language": "en", "mode": "hiten",
+            "language": "en", "mode": "owner",
             "publish_ts": time.time()}
 
 
 def final(turn, text="haan suno"):
     return {"turn": turn, "text": text, "language": "hi",
-            "mode": "hiten", "speech_end_ts": time.time() - 1,
+            "mode": "owner", "speech_end_ts": time.time() - 1,
             "publish_ts": time.time()}
 
 
 def partial(turn, text="haan sun"):
     return {"turn": turn, "text": text, "language": "hi",
-            "mode": "hiten", "partial": True,
+            "mode": "owner", "partial": True,
             "publish_ts": time.time()}
 
 
