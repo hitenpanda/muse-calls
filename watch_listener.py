@@ -4,8 +4,8 @@
 The chain workflow on the PUBLIC muse-calls repo runs overlapping
 listen-relay windows (see RELIABILITY.md), each with an unguessable
 session id announced in relay/current-session.txt in the PRIVATE
-corry-calls repo. This watcher follows that rotation and wakes Corry
-the instant Hiten calls and speaks.
+private repo. This watcher follows that rotation and wakes the agent
+the instant the owner calls and speaks.
 
 Usage:
   watch_listener.py                 # fresh watch: turn 1 of current
@@ -17,12 +17,12 @@ Usage:
 Run as a background exec. Exit output is one line:
   {"session": ..., "turn": n, "text": ..., "language": ...}
   ENDED    (in-call session ended before the next turn)
-  TIMEOUT  (nothing heard; Corry restarts the watcher)
+  TIMEOUT  (nothing heard; the agent restarts the watcher)
 
-Restart procedure (Corry): on transcript -> post what he said to
+Restart procedure (agent): on transcript -> post what they said to
 chat, FIRST start watch_listener.py <session> <turn+1>, THEN reply
 via watch_turn.py --send-reply-stream (see CALLME.md). Payload
-"mode" is "hiten" (normal relay) or "screening" (stranger: run the
+"mode" is "owner" (normal relay) or "screening" (stranger: run the
 screening.py state machine, summary to WhatsApp+chat at close).
 On ENDED/TIMEOUT -> start a fresh watch_listener.py, or run with
 --supervise and the watcher restarts itself on TIMEOUT/ENDED
@@ -32,7 +32,7 @@ encrypted (mqtt_crypto.py); plaintext is rejected when the key is
 loaded, GitHub-file fallback (private repo) covers the gap.
 
 Watcher contract (watcher_contract.py): turn=1 type="greeting"
-("[CALL_CONNECTED] ...") is NOT Hiten speaking -- never post it as
+("[CALL_CONNECTED] ...") is NOT the owner speaking -- never post it as
 "You said"; greet briefly as turn 1 (watcher_note says so). If he
 spoke first (turn 2 exists) the greeting is superseded/skipped.
 Partials surface early with a warm/pre-draft watcher_note; never
@@ -43,7 +43,7 @@ carry stage timestamps only, never transcript text.
 
 Robustness (2026-12-27 reliability pass):
 - A stale current-session announcement (>35 min old) is not
-  subscribed: its retained MQTT transcript would false-wake Corry
+  subscribed: its retained MQTT transcript would false-wake the agent
   with an old call. The watcher waits for a fresh announcement.
 - MQTT drops are reconnected (throttled); retained messages cover
   the gap, GitHub-file fallback covers broker outages.
@@ -128,7 +128,7 @@ class Watcher:
         self.ended = threading.Event()
         self.payload = None
         self.mqtt = None
-        self.client_id = unique_client_id("corry-agent", session)
+        self.client_id = unique_client_id("muse-agent", session)
         self.last_connect_attempt = 0.0
         self._auto_greeted = False
 
@@ -180,7 +180,7 @@ class Watcher:
                 self.ended.set()
             return
         # Require actual transcript text: a payload without it must
-        # not wake Corry with an empty turn (audit B13). Greeting /
+        # not wake the agent with an empty turn (audit B13). Greeting /
         # partial annotation, supersede and replay guards live in
         # watcher_contract.TurnCollector.
         if payload.get("turn", 0) >= self.turn and payload.get("text"):
@@ -287,7 +287,7 @@ def watch_once(session_arg, turn, timeout, allow_replay=False):
             # Check turn..turn+2 and feed ALL found, in turn order:
             # a greeting user-1.txt beside a real user-2.txt must
             # surface turn 2 only (greeting superseded), never the
-            # greeting as if Hiten had spoken.
+            # greeting as if the owner had spoken.
             if now - last_fallback_check >= 10:
                 last_fallback_check = now
                 for fturn in range(watcher.turn, watcher.turn + 3):
