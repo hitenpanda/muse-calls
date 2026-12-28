@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast outbound dial: ask the warm 24/7 listener to call Hiten.
+"""Fast outbound dial: ask the warm 24/7 listener to call the owner.
 
 Ring-gap fix (2026-12-28, live out-nx4vd9 / out-ppde76): a fresh
 workflow dispatch took ~49s from dispatch to 180 Ringing
@@ -93,10 +93,12 @@ def build_request(session, greeting_url, max_seconds, ack_timeout,
         "greeting_url": greeting_url or "",
         "max_seconds": int(max_seconds),
         "sent_ts": now,
-        # Listener must start dialling by ack deadline + 4s
-        # slack (MQTT + poll jitter); after that dial_fast has
-        # fallen back and the request must be dropped.
-        "expires_ts": now + ack_timeout + 4,
+        # Listener must start dialling by the ack deadline;
+        # after that dial_fast falls back and the request MUST
+        # be dropped -- slack here = double-dial window (audit
+        # 2026-12-28). Request is built before connect/lookup,
+        # so expiry is conservative, never late.
+        "expires_ts": now + ack_timeout,
     }
 
 
@@ -164,7 +166,7 @@ def try_warm(session, greeting_url, max_seconds, ack_timeout,
     mqtt = None
     try:
         mqtt = MqttRelay(
-            client_id=unique_client_id("corry-dial", session),
+            client_id=unique_client_id("muse-dial", session),
             clean_session=True).connect()
         if lookup_thread is not None:
             lookup_thread.join(timeout=15)
