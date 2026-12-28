@@ -12,41 +12,16 @@ spelling (chat/logs); OWNER_TTS_NAME / OWNER_TTS_NAME_HI are the
 spellings synthesis pronounces correctly, when they differ.
 Use phoneticize_for_tts() on reply text before synthesis.
 """
-import json
 import os
 import random
 import re
 from dataclasses import dataclass, field
 
 # ------------------------------------------------------------- pronunciation
-# Env first, then untracked local config.json beside this file
-# (agent machine: env vars were empty live 2026-12-28, so the
-# mapping silently no-opped and the name came out "hidden").
-def _cfg(key):
-    val = os.environ.get(key, "").strip()
-    if val:
-        return val
-    try:
-        cfg = json.loads((__import__("pathlib").Path(__file__).parent
-                          / "config.json").read_text())
-        return str(cfg.get(key, "")).strip()
-    except Exception:  # noqa: BLE001 - config is optional
-        return ""
-
-
-OWNER_NAME = _cfg("OWNER_NAME")
-TTS_NAME_EN = _cfg("OWNER_TTS_NAME") or OWNER_NAME
-TTS_NAME_HI = _cfg("OWNER_TTS_NAME_HI") or TTS_NAME_EN
-# Measured 2026-12-28 (render + Whisper-small transcribe-back):
-# हितेन -> "Hiten" in BOTH en and hi TTS; Hittin -> "Hidden",
-# Hi-ten -> "Hi Ten", Hiten(en) -> "Hithin", Hiten(hi) -> "hit end".
-# So for this owner the Hindi spelling is the TTS name in both
-# languages, even when the vars are empty.
-if OWNER_NAME == "Hiten":
-    if TTS_NAME_EN in ("", "Hiten", "Hi-ten", "Hittin"):
-        TTS_NAME_EN = "हितेन"
-    if TTS_NAME_HI in ("", "Hiten", "Hi-ten", "Hittin"):
-        TTS_NAME_HI = "हितेन"
+OWNER_NAME = os.environ.get("OWNER_NAME", "").strip()
+TTS_NAME_EN = os.environ.get("OWNER_TTS_NAME", "").strip() or OWNER_NAME
+TTS_NAME_HI = (os.environ.get("OWNER_TTS_NAME_HI", "").strip()
+               or TTS_NAME_EN)
 
 
 def phoneticize_for_tts(text, language="en"):
