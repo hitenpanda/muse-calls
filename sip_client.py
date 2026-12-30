@@ -475,6 +475,13 @@ class SipClient:
                 chunk = self.sock.recv(65536)
             except (socket.timeout, TimeoutError):
                 return None
+            except OSError as exc:
+                # Linphone resets idle TLS connections (~16 min in,
+                # 2026-12-30 listener crashes): surface as the same
+                # ConnectionClosed callers already handle, never as
+                # an unhandled ConnectionResetError/SSLError crash.
+                raise ConnectionClosed(
+                    f"SIP connection lost: {type(exc).__name__}") from exc
             if not chunk:
                 raise ConnectionClosed("SIP connection closed by peer")
             if self.transport == "udp":
