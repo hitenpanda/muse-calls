@@ -954,7 +954,9 @@ class Call:
         cand_conf_frames = 0
         far_active_frames = 0
         tentative_fired = False  # tentative STT sent this pause
-        cand_window = self._collections.deque(maxlen=15)
+        cand_window = self._collections.deque(maxlen=20)
+        far_onset_frames = 0  # sustained voiced frames in far pause
+        far_interrupted = False  # already cut this playback
         conf_frames = 0       # voiced-confidence frames in utterance
         echo_contaminated = False
 
@@ -1025,16 +1027,20 @@ class Call:
                 # energy counts as the owner speaking.  Echo is dropped
                 # here however loud; quiet speech over echo scores.
                 threshold = max(280.0, min(noise_floor * 2.5, 420.0))
-                evidence = ((stats.near_rms > 3000
-                             and stats.resid_rms > 2000)
-                            or (not stats.echo_explained
+                echo_dominant = (
+                    stats.corr > 0.55
+                    and stats.unexplained_rms > 0.35 * stats.near_rms
+                    and stats.unexplained_rms < 2000)
+                evidence = (not echo_dominant
+                            and not stats.echo_explained
                             and stats.near_rms > 300
                             and not (stats.corr > 0.45
                                      and stats.unexplained_rms
-                                     > 0.75 * stats.near_rms)
+                                     > 0.75 * stats.near_rms
+                                     and stats.unexplained_rms < 2000)
                             and stats.unexplained_rms > threshold
                             and (stats.voiced_conf > 0.3
-                                 or stats.unexplained_rms > 900)))
+                                 or stats.unexplained_rms > 900))
                 cand_window.append(bool(evidence))
                 if evidence:
                     cand_packets.append(packet)
@@ -1051,10 +1057,12 @@ class Call:
                         cand_conf_frames = 0
                     elif cand_packets:
                         cand_packets.append(packet)
-                if (cand_score >= 8.0 and len(cand_packets) >= 6
-                        and sum(cand_window) >= 8
+                if (cand_score >= 12.0 and len(cand_packets) >= 8
+                        and sum(cand_window) >= 10
                         and (self._aec._delay_valid
                              or far_active_frames >= 18)
+                        and (stats.corr < 0.55
+                             or stats.unexplained_rms >= 2000)
                         and ((far_active_frames >= 50
                               and stats.delay_age > 0.8)
                              or stats.corr < 0.3
@@ -1076,12 +1084,13 @@ class Call:
                     echo_contaminated = True
                     cand_packets, cand_score, cand_conf_frames = [], 0.0, 0
                     self.vad_speaking.set()
-                    if os.environ.get("AEC_DEBUG"):
-                        print(f"AEC_TRIGGER far_frames={far_active_frames} "
-                              f"score={cand_score:.1f} corr={stats.corr:.2f} "
-                              f"unexp={stats.unexplained_rms:.0f} "
-                              f"near={stats.near_rms:.0f} "
-                              f"age={stats.echo_age:.2f}", file=sys.stderr)
+                    print(f"BARGE_IN path=aec far_frames="
+                          f"{far_active_frames} corr={stats.corr:.2f} "
+                          f"unexp={stats.unexplained_rms:.0f} "
+                          f"near={stats.near_rms:.0f} "
+                          f"resid={stats.resid_rms:.0f} "
+                          f"age={stats.echo_age:.2f}",
+                          file=sys.stderr, flush=True)
                     if far_playing or self.speaking.is_set():
                         self._trigger_interrupt()
                 else:
@@ -1145,6 +1154,9 @@ class Call:
             # Threshold capped: steady noise must not poison the
             # floor until quiet speech is dropped (audit B2).
             threshold = max(350.0, min(noise_floor * 3, 450.0))
+            if speech_at is None and not far_playing:
+                far_onset_frames = 0
+                far_interrupted = False
             if level > threshold:
                 if speech_at is None:
                     buffer = bytearray(b"".join(pre_roll))
@@ -1157,10 +1169,6 @@ class Call:
                     trailing_silence_frames = 0
                     speech_at = now
                     self.vad_speaking.set()
-                    if far_playing:
-                        # Speech onset during (quiet) playback with
-                        # no echo explanation: barge-in.
-                        self._trigger_interrupt()
                 buffer.extend(packet)
                 buffer_frames += 1
                 voiced_frames += 1
@@ -1169,6 +1177,23 @@ class Call:
                 trailing_silence_frames = 0
                 last_voice = now
                 tentative_fired = False
+                if far_playing and not far_interrupted:
+                    # Barge-in during a far pause needs sustained
+                    # decisive speech, not one loud frame (noise /
+                    # echo tail cut replies mid-sentence,
+                    # 2026-12-30). Capture above is unaffected.
+                    if level > max(threshold, 700.0):
+                        far_onset_frames += 1
+                        if far_onset_frames >= 8:
+                            far_interrupted = True
+                            print(f"BARGE_IN path=vad-pause "
+                                  f"level={level:.0f} "
+                                  f"frames={far_onset_frames}",
+                                  file=sys.stderr, flush=True)
+                            self._trigger_interrupt()
+                    else:
+                        far_onset_frames = max(
+                            0, far_onset_frames - 1)
             elif speech_at is not None:
                 buffer.extend(packet)
                 buffer_frames += 1
