@@ -3120,7 +3120,8 @@ def main():
                 set_status(session, "busy-retrying", bus)
                 time.sleep(20)
                 continue
-            reason = {486: "busy", 603: "declined"}.get(
+            reason = {486: "busy", 603: "declined",
+                      408: "no-answer"}.get(
                 code, "no-answer" if code is None else "failed")
             set_status(session, reason, bus)
             flush_status()
@@ -3142,7 +3143,12 @@ def main():
         print(json.dumps({"answered": answered, "reason": reason,
                           "sip_status": code, "turns": turns,
                           "duration": duration}))
-        return 0 if answered else 2
+        # Unanswered/declined/busy is a normal call outcome, not a
+        # workflow failure: exit 0 so GitHub does not mail a
+        # failure alert for every missed briefing call
+        # (2026-12-30 10:03 IST). Status file carries the reason.
+        return 0 if answered or reason in (
+            "no-answer", "declined", "busy") else 2
 
     # Listen mode: serve call after call until the wait window
     # expires. Each call gets its own sub-session, announced like
@@ -3237,7 +3243,32 @@ def main():
             try:
                 msg = client.receive(timeout=0.25)
             except ConnectionClosed:
-                print("SIP connection closed while listening",
+                # Server reset the idle TLS connection (2026-12-30:
+                # both listener windows crashed ~16 min in and
+                # GitHub mailed failure alerts). Reconnect +
+                # re-REGISTER in place and keep listening; only
+                # give up the window if reconnect keeps failing.
+                print("SIP connection lost while listening; "
+                      "reconnecting", file=sys.stderr, flush=True)
+                reconnected = False
+                for attempt in range(5):
+                    if time.time() >= window_deadline:
+                        break
+                    try:
+                        client.connect()
+                        client.register()
+                        reconnected = True
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"SIP reconnect attempt {attempt + 1} "
+                              f"failed: {type(exc).__name__}",
+                              file=sys.stderr, flush=True)
+                        time.sleep(min(2 ** attempt, 15))
+                if reconnected:
+                    log_timing("sip_reconnected")
+                    last_announce_ts = 0.0
+                    continue
+                print("SIP reconnect failed; ending window",
                       file=sys.stderr)
                 sip_dead = True
                 break
