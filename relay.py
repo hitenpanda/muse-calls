@@ -1173,7 +1173,8 @@ def dial_out(client, cfg, session):
                 return None, 488
             log_timing("codec", codec=choice[0], pt=choice[1],
                        rate=call.sample_rate,
-                       runner_commit=runner_commit,
+                       runner_commit=os.environ.get(
+                           "GITHUB_SHA", "")[:12] or "unknown",
                        opus_available=int(OPUS_AVAILABLE),
                        aec_available=int(aec_status()[0]),
                        aec_engine=aec_status()[1] or "none")
